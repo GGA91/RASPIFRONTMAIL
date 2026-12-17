@@ -1,0 +1,12 @@
+[Unit]
+Description=RASPIFRONTMAIL - Nettoyage quotidien des sauvegardes Fetchmail
+
+[Timer]
+OnCalendar=*-*-* 03:35:00
+Persistent=true
+AccuracySec=1s
+Unit=frontmail-retention-fetchmail.service
+
+[Install]
+WantedBy=timers.target
+

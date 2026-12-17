@@ -1,0 +1,114 @@
+#!/usr/bin/python3 -I
+"""RASPIFRONTMAIL - passerelle RBL Web, entrée JSON uniquement."""
+import json
+import os
+import subprocess
+import sys
+import syslog
+
+sys.path.insert(0, "/usr/local/lib/frontmail")
+import rbl_metier as metier
+import rbl_transaction as transaction
+
+VERSION = "1.0.0"
+MAX_ENTREE = 262144
+os.umask(0o077)
+
+
+def exiger(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def preparer(avant, action, donnees):
+    projet = json.loads(json.dumps(avant))
+    exiger(isinstance(donnees, dict), "Donnees invalides")
+    fournisseurs = projet["fournisseurs"]
+    if action == "global":
+        exiger(set(donnees) == {"actif"} and type(donnees["actif"]) is bool, "Activation invalide")
+        projet["actif"] = donnees["actif"]
+    elif action == "mode":
+        exiger(set(donnees) == {"id", "mode"}, "Parametres invalides")
+        mode = donnees["mode"]
+        exiger(mode in ("observation", "protection", "desactive"), "Mode invalide")
+        choix = [f for f in fournisseurs if f["id"] == donnees["id"]]
+        exiger(len(choix) == 1, "Fournisseur inconnu")
+        choix[0]["actif"] = mode != "desactive"
+        if mode != "desactive":
+            choix[0]["mode"] = mode
+    elif action in ("ajouter", "modifier"):
+        exiger(set(donnees) == {"fournisseur"} and isinstance(donnees["fournisseur"], dict), "Fournisseur invalide")
+        f = donnees["fournisseur"]
+        exiger(isinstance(f.get("id"), str), "Identifiant invalide")
+        choix = [i for i, ancien in enumerate(fournisseurs) if ancien["id"] == f["id"]]
+        if action == "ajouter":
+            exiger(not choix, "Fournisseur deja existant")
+            fournisseurs.append(f)
+        else:
+            exiger(len(choix) == 1, "Fournisseur inconnu")
+            fournisseurs[choix[0]] = f
+    elif action == "supprimer":
+        exiger(set(donnees) == {"id"}, "Parametres invalides")
+        choix = [i for i, f in enumerate(fournisseurs) if f["id"] == donnees["id"]]
+        exiger(len(choix) == 1, "Fournisseur inconnu")
+        del fournisseurs[choix[0]]
+    else:
+        raise ValueError("Action interdite")
+    return metier.valider(projet)
+
+
+def executer(requete):
+    exiger(isinstance(requete, dict), "Requete invalide")
+    if requete == {"action": "verifier"}:
+        with transaction.verrou():
+            exiger(not transaction.journal_present(), "Transaction interrompue")
+            avant = transaction.lire_appliquee()
+            exiger(metier.lire_configuration() == avant, "Brouillon present")
+            transaction.verifier_contexte()
+            transaction.verifier_actuelle(avant)
+        return {"conforme": True, "modifie": False}
+    exiger(set(requete) == {"action", "attendue", "donnees"}, "Requete invalide")
+    action = requete["action"]
+    exiger(action in ("global", "mode", "ajouter", "modifier", "supprimer"), "Action interdite")
+    attendue = metier.valider(requete["attendue"])
+    with transaction.verrou():
+        exiger(not transaction.journal_present(), "Transaction interrompue")
+        avant = transaction.lire_appliquee()
+        disque = metier.lire_configuration()
+        exiger(disque == avant, "Brouillon present")
+        if avant != attendue:
+            return {"conforme": False, "code": "conflit"}
+        projet = preparer(avant, action, requete["donnees"])
+        resultat = transaction.appliquer_interne(projet, avant, disque, "web_" + action)
+    # Publication hors verrou : le service de publication prend son propre verrou.
+    publie = False
+    try:
+        p = subprocess.run(
+            ["/usr/local/sbin/frontmail-etat-rbl", "publier"],
+            capture_output=True, timeout=30, check=False,
+            env=transaction.ENV,
+        )
+        publie = p.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return {"conforme": True, "modifie": resultat["modifie"], "publie": publie}
+
+
+def principal():
+    exiger(os.geteuid() == 0 and len(sys.argv) == 1, "Commande interdite")
+    brut = sys.stdin.buffer.read(MAX_ENTREE + 1)
+    exiger(0 < len(brut) <= MAX_ENTREE, "Entree invalide")
+    requete = json.loads(brut.decode("utf-8"), object_pairs_hook=metier.sans_doublons)
+    return executer(requete)
+
+
+if __name__ == "__main__":
+    try:
+        resultat = principal()
+        print(json.dumps({"version": VERSION, **resultat}, ensure_ascii=False))
+        sys.exit(0 if resultat["conforme"] else 1)
+    except Exception as erreur:
+        syslog.openlog("frontmail-rbl-web", syslog.LOG_PID, syslog.LOG_AUTH)
+        syslog.syslog(syslog.LOG_ERR, str(erreur).replace("\n", " ")[:1200])
+        print(json.dumps({"version": VERSION, "conforme": False, "code": "erreur"}))
+        sys.exit(2)

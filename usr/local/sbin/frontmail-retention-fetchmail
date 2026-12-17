@@ -1,0 +1,574 @@
+#!/usr/bin/python3 -I
+
+# ============================================================
+# RASPIFRONTMAIL
+# Retention automatique des sauvegardes Fetchmail
+#
+# Conservation : 30 jours
+# Minimum permanent : 10 sauvegardes ordinaires
+# Maximum : 100 sauvegardes ordinaires
+# Sauvegarde initiale protegee
+#
+# Actions :
+#   simuler
+#   nettoyer
+#
+# Aucune suppression pendant une transaction.
+# ============================================================
+
+import os
+import re
+import sys
+import stat
+import fcntl
+import syslog
+
+from pathlib import Path
+from datetime import datetime, timedelta
+
+
+os.umask(0o077)
+
+BACKUPS = Path(
+    "/var/backups/frontmail/fetchmail"
+)
+
+LOCK = "/run/frontmail-maintenance-fetchmail.lock"
+
+JOURNAL = Path(
+    "/var/lib/frontmail/transactions/fetchmail/transaction.json"
+)
+
+RETENTION_JOURS = 30
+
+MINIMUM_SAUVEGARDES = 10
+
+MAXIMUM_SAUVEGARDES = 100
+
+SAUVEGARDE_INITIALE = "20261208-090800-initiale"
+
+MODELE_IDENTIFIANT = re.compile(
+    r"[0-9]{8}-[0-9]{6}-[a-z0-9_]{8}"
+)
+
+syslog.openlog(
+    "frontmail-fetchmail-retention",
+    syslog.LOG_PID,
+    syslog.LOG_AUTH
+)
+
+
+# ============================================================
+# Journalisation
+# ============================================================
+
+def journal(message, priorite=syslog.LOG_INFO):
+
+    syslog.syslog(priorite, message)
+
+
+# ============================================================
+# Synchronisation d'un repertoire
+# ============================================================
+
+def synchroniser_repertoire(repertoire):
+
+    descripteur = os.open(
+        repertoire,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    )
+
+    try:
+
+        os.fsync(descripteur)
+
+    finally:
+
+        os.close(descripteur)
+
+
+# ============================================================
+# Verification des repertoires
+# ============================================================
+
+def verifier_repertoire(chemin):
+
+    informations = chemin.lstat()
+
+    if not stat.S_ISDIR(informations.st_mode):
+
+        raise RuntimeError(
+            "Repertoire non valide : " + str(chemin)
+        )
+
+    if informations.st_uid != 0 or informations.st_gid != 0:
+
+        raise RuntimeError(
+            "Proprietaire incorrect : " + str(chemin)
+        )
+
+    if stat.S_IMODE(informations.st_mode) != 0o700:
+
+        raise RuntimeError(
+            "Permissions incorrectes : " + str(chemin)
+        )
+
+
+# ============================================================
+# Verification du journal transactionnel
+# ============================================================
+
+def transaction_en_cours():
+
+    verifier_repertoire(JOURNAL.parent)
+
+    try:
+
+        JOURNAL.lstat()
+
+    except FileNotFoundError:
+
+        return False
+
+    return True
+
+
+# ============================================================
+# Verification d'une sauvegarde
+# ============================================================
+
+def verifier_sauvegarde(repertoire):
+
+    verifier_repertoire(repertoire)
+
+    elements = list(repertoire.iterdir())
+
+    if len(elements) != 1:
+
+        raise RuntimeError(
+            "Contenu inattendu : " + str(repertoire)
+        )
+
+    fichier = repertoire / "fetchmailrc"
+
+    informations = fichier.lstat()
+
+    if not stat.S_ISREG(informations.st_mode):
+
+        raise RuntimeError(
+            "Fichier non valide : " + str(fichier)
+        )
+
+    if informations.st_uid != 0 or informations.st_gid != 0:
+
+        raise RuntimeError(
+            "Proprietaire incorrect : " + str(fichier)
+        )
+
+    if stat.S_IMODE(informations.st_mode) != 0o600:
+
+        raise RuntimeError(
+            "Permissions incorrectes : " + str(fichier)
+        )
+
+    if informations.st_size <= 0:
+
+        raise RuntimeError(
+            "Sauvegarde vide : " + str(fichier)
+        )
+
+    if informations.st_nlink != 1:
+
+        raise RuntimeError(
+            "Lien physique inattendu : " + str(fichier)
+        )
+
+    return fichier
+
+
+# ============================================================
+# Inventaire des sauvegardes
+# ============================================================
+
+def inventorier():
+
+    verifier_repertoire(BACKUPS)
+
+    sauvegardes = []
+
+    initiale = False
+
+    ignorees = 0
+
+    maintenant = datetime.now()
+
+    for repertoire in BACKUPS.iterdir():
+
+        identifiant = repertoire.name
+
+        if identifiant == SAUVEGARDE_INITIALE:
+
+            initiale = True
+
+            print(
+                "PROTEGEE : "
+                + identifiant
+                + " - sauvegarde initiale"
+            )
+
+            continue
+
+        if not MODELE_IDENTIFIANT.fullmatch(identifiant):
+
+            ignorees += 1
+
+            journal(
+                "Entree ignoree : " + identifiant,
+                syslog.LOG_WARNING
+            )
+
+            continue
+
+        try:
+
+            verifier_sauvegarde(repertoire)
+
+            date_creation = datetime.strptime(
+                identifiant[:15],
+                "%Y%m%d-%H%M%S"
+            )
+
+            if date_creation > maintenant:
+
+                raise RuntimeError(
+                    "Date de sauvegarde dans le futur."
+                )
+
+            sauvegardes.append({
+                "identifiant": identifiant,
+                "repertoire": repertoire,
+                "date_creation": date_creation
+            })
+
+        except Exception as erreur:
+
+            ignorees += 1
+
+            journal(
+                "Sauvegarde ignoree : "
+                + identifiant
+                + " - "
+                + str(erreur),
+                syslog.LOG_WARNING
+            )
+
+    sauvegardes.sort(
+        key=lambda element: (
+            element["date_creation"],
+            element["identifiant"]
+        ),
+        reverse=True
+    )
+
+    return sauvegardes, initiale, ignorees
+
+
+# ============================================================
+# Suppression controlee
+# ============================================================
+
+def supprimer_sauvegarde(repertoire):
+
+    if repertoire.name == SAUVEGARDE_INITIALE:
+
+        raise RuntimeError(
+            "Suppression de la sauvegarde initiale interdite."
+        )
+
+    if repertoire.parent != BACKUPS:
+
+        raise RuntimeError(
+            "Repertoire hors zone de sauvegarde."
+        )
+
+    if not MODELE_IDENTIFIANT.fullmatch(repertoire.name):
+
+        raise RuntimeError(
+            "Identifiant de sauvegarde incorrect."
+        )
+
+    if transaction_en_cours():
+
+        raise RuntimeError(
+            "Transaction presente - suppression interdite."
+        )
+
+    fichier = verifier_sauvegarde(repertoire)
+
+    # Aucune suppression recursive.
+    # Seul fetchmailrc peut etre supprime.
+
+    fichier.unlink()
+
+    synchroniser_repertoire(repertoire)
+
+    repertoire.rmdir()
+
+    synchroniser_repertoire(BACKUPS)
+
+    journal(
+        "Sauvegarde supprimee : "
+        + repertoire.name
+    )
+
+
+# ============================================================
+# Application de la politique de retention
+# ============================================================
+
+def appliquer_retention(simulation=True):
+
+    sauvegardes, initiale, ignorees = inventorier()
+
+    limite = datetime.now() - timedelta(
+        days=RETENTION_JOURS
+    )
+
+    conservees = 0
+
+    supprimables = 0
+
+    supprimees = 0
+
+    print(
+        "Mode : "
+        + ("SIMULATION" if simulation else "NETTOYAGE")
+    )
+
+    print(
+        "Sauvegardes ordinaires valides : "
+        + str(len(sauvegardes))
+    )
+
+    print(
+        "Sauvegarde initiale presente : "
+        + ("OUI" if initiale else "NON")
+    )
+
+    print(
+        "Entrees ignorees : "
+        + str(ignorees)
+    )
+
+    print(
+        "Retention : "
+        + str(RETENTION_JOURS)
+        + " jours"
+    )
+
+    print(
+        "Minimum conserve : "
+        + str(MINIMUM_SAUVEGARDES)
+    )
+
+    print(
+        "Maximum conserve : "
+        + str(MAXIMUM_SAUVEGARDES)
+    )
+
+    print(
+        "Date limite : "
+        + limite.strftime("%Y-%m-%d %H:%M:%S")
+    )
+
+    print()
+
+    for index, sauvegarde in enumerate(sauvegardes):
+
+        identifiant = sauvegarde["identifiant"]
+
+        date_creation = sauvegarde["date_creation"]
+
+        if index < MINIMUM_SAUVEGARDES:
+
+            conservees += 1
+
+            print(
+                "CONSERVER : "
+                + identifiant
+                + " - minimum permanent"
+            )
+
+            continue
+
+        if index >= MAXIMUM_SAUVEGARDES:
+
+            motif = "maximum depasse"
+
+        elif date_creation < limite:
+
+            motif = "retention expiree"
+
+        else:
+
+            conservees += 1
+
+            print(
+                "CONSERVER : "
+                + identifiant
+                + " - retention 30 jours"
+            )
+
+            continue
+
+        supprimables += 1
+
+        if simulation:
+
+            print(
+                "A SUPPRIMER : "
+                + identifiant
+                + " - "
+                + motif
+            )
+
+        else:
+
+            supprimer_sauvegarde(
+                sauvegarde["repertoire"]
+            )
+
+            supprimees += 1
+
+            print(
+                "SUPPRIMEE : "
+                + identifiant
+                + " - "
+                + motif
+            )
+
+    print()
+
+    print(
+        "Sauvegardes ordinaires conservees : "
+        + str(conservees)
+    )
+
+    print(
+        "Sauvegarde initiale protegee : "
+        + str(int(initiale))
+    )
+
+    print(
+        "Sauvegardes supprimables : "
+        + str(supprimables)
+    )
+
+    print(
+        "Sauvegardes supprimees : "
+        + str(supprimees)
+    )
+
+    journal(
+        "Retention Fetchmail - mode="
+        + ("simulation" if simulation else "nettoyage")
+        + f" - total={len(sauvegardes)}"
+        + f" - conservees={conservees}"
+        + f" - initiale={int(initiale)}"
+        + f" - ignorees={ignorees}"
+        + f" - supprimables={supprimables}"
+        + f" - supprimees={supprimees}"
+    )
+
+
+# ============================================================
+# Programme principal
+# ============================================================
+
+def main():
+
+    if os.geteuid() != 0:
+
+        raise PermissionError(
+            "Execution root obligatoire."
+        )
+
+    if len(sys.argv) != 2:
+
+        raise ValueError(
+            "Une seule action est attendue."
+        )
+
+    action = sys.argv[1]
+
+    if action not in ("simuler", "nettoyer"):
+
+        raise ValueError(
+            "Action non autorisee."
+        )
+
+    with open(LOCK, "a") as verrou:
+
+        try:
+
+            fcntl.flock(
+                verrou,
+                fcntl.LOCK_EX | fcntl.LOCK_NB
+            )
+
+        except BlockingIOError:
+
+            message = (
+                "Retention reportee - "
+                "Maintenance Fetchmail en cours."
+            )
+
+            journal(message)
+
+            print(message)
+
+            return 0
+
+        if transaction_en_cours():
+
+            message = (
+                "Retention reportee - "
+                "Transaction Fetchmail non finalisee."
+            )
+
+            journal(message, syslog.LOG_WARNING)
+
+            print(message)
+
+            return 0
+
+        appliquer_retention(
+            simulation=(action == "simuler")
+        )
+
+    return 0
+
+
+# ============================================================
+# Point d'entree
+# ============================================================
+
+if __name__ == "__main__":
+
+    try:
+
+        sys.exit(main())
+
+    except Exception as erreur:
+
+        journal(
+            str(erreur),
+            syslog.LOG_ERR
+        )
+
+        print(
+            "ERREUR : " + str(erreur),
+            file=sys.stderr
+        )
+
+        sys.exit(1)

@@ -1,0 +1,27 @@
+[Unit]
+Description=RASPIFRONTMAIL - Collecte des statistiques Bayes
+After=mariadb.service
+Requires=mariadb.service
+
+[Service]
+Type=oneshot
+User=spamass-milter
+Group=spamass-milter
+
+Environment=HOME=/var/lib/spamass-milter
+WorkingDirectory=/opt/raspifrontmail/bayes
+
+ExecStart=/usr/bin/php /opt/raspifrontmail/bayes/collecteur_bayes.php
+
+TimeoutStartSec=60
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=frontmail-bayes
+
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
+ReadWritePaths=/var/lib/spamass-milter/.spamassassin
+UMask=0077

@@ -1,0 +1,4 @@
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-sauvegardes-antivirus lister
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-sauvegardes-antivirus comparer *
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-sauvegardes-antivirus restaurer *
+

@@ -1,0 +1,25 @@
+[Unit]
+Description=RASPIFRONTMAIL - Retention des sauvegardes Fetchmail
+Requires=systemd-tmpfiles-setup.service
+After=systemd-tmpfiles-setup.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+
+ExecStart=/usr/local/sbin/frontmail-retention-fetchmail nettoyer
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+
+ReadWritePaths=/var/backups/frontmail/fetchmail
+ReadWritePaths=/run/frontmail-maintenance-fetchmail.lock
+
+StandardOutput=journal
+StandardError=journal
+
+TimeoutStartSec=120

@@ -1,0 +1,407 @@
+#!/usr/bin/python3 -I
+
+# ============================================================
+# RASPIFRONTMAIL
+# Retention automatique des sauvegardes antivirus
+#
+# Conservation : 30 jours
+# Minimum permanent : 10 sauvegardes
+#
+# Actions :
+#   simuler
+#   nettoyer
+# ============================================================
+
+import os
+import re
+import sys
+import stat
+import fcntl
+import syslog
+
+from pathlib import Path
+from datetime import datetime, timedelta
+
+
+os.umask(0o077)
+
+BACKUPS = Path(
+    "/var/backups/frontmail/antivirus"
+)
+
+LOCK = "/run/frontmail-antivirus.lock"
+
+RETENTION_JOURS = 30
+
+MINIMUM_SAUVEGARDES = 10
+
+MODELE_IDENTIFIANT = re.compile(
+    r"[0-9]{8}-[0-9]{6}-[a-z0-9_]{8}"
+)
+
+syslog.openlog(
+    "frontmail-antivirus-retention",
+    syslog.LOG_PID,
+    syslog.LOG_AUTH
+)
+
+
+# ============================================================
+# Journalisation
+# ============================================================
+
+def journal(message, priorite=syslog.LOG_INFO):
+
+    syslog.syslog(priorite, message)
+
+
+# ============================================================
+# Verification des repertoires
+# ============================================================
+
+def verifier_repertoire(chemin):
+
+    informations = chemin.lstat()
+
+    if not stat.S_ISDIR(informations.st_mode):
+
+        raise RuntimeError(
+            "Repertoire non valide : " + str(chemin)
+        )
+
+    if informations.st_uid != 0:
+
+        raise RuntimeError(
+            "Proprietaire incorrect : " + str(chemin)
+        )
+
+    if informations.st_mode & 0o022:
+
+        raise RuntimeError(
+            "Permissions dangereuses : " + str(chemin)
+        )
+
+
+# ============================================================
+# Verification d'une sauvegarde
+# ============================================================
+
+def verifier_sauvegarde(repertoire):
+
+    verifier_repertoire(repertoire)
+
+    elements = list(repertoire.iterdir())
+
+    if len(elements) != 1:
+
+        raise RuntimeError(
+            "Contenu inattendu : " + str(repertoire)
+        )
+
+    fichier = repertoire / "clamd.conf"
+
+    informations = fichier.lstat()
+
+    if not stat.S_ISREG(informations.st_mode):
+
+        raise RuntimeError(
+            "Fichier non valide : " + str(fichier)
+        )
+
+    if informations.st_uid != 0:
+
+        raise RuntimeError(
+            "Proprietaire incorrect : " + str(fichier)
+        )
+
+    if informations.st_mode & 0o022:
+
+        raise RuntimeError(
+            "Permissions incorrectes : " + str(fichier)
+        )
+
+    if informations.st_size <= 0:
+
+        raise RuntimeError(
+            "Sauvegarde vide : " + str(fichier)
+        )
+
+    return fichier
+
+
+# ============================================================
+# Inventaire des sauvegardes
+# ============================================================
+
+def inventorier():
+
+    verifier_repertoire(BACKUPS)
+
+    sauvegardes = []
+
+    for repertoire in BACKUPS.iterdir():
+
+        identifiant = repertoire.name
+
+        if not MODELE_IDENTIFIANT.fullmatch(
+            identifiant
+        ):
+
+            journal(
+                "Entree ignoree : " + identifiant,
+                syslog.LOG_WARNING
+            )
+
+            continue
+
+        try:
+
+            verifier_sauvegarde(repertoire)
+
+            date_creation = datetime.strptime(
+                identifiant[:15],
+                "%Y%m%d-%H%M%S"
+            )
+
+            sauvegardes.append({
+                "identifiant": identifiant,
+                "repertoire": repertoire,
+                "date_creation": date_creation
+            })
+
+        except Exception as erreur:
+
+            journal(
+                "Sauvegarde ignoree : "
+                + identifiant
+                + " - "
+                + str(erreur),
+                syslog.LOG_WARNING
+            )
+
+    sauvegardes.sort(
+        key=lambda element: (
+            element["date_creation"],
+            element["identifiant"]
+        ),
+        reverse=True
+    )
+
+    return sauvegardes
+
+
+# ============================================================
+# Suppression controlee
+# ============================================================
+
+def supprimer_sauvegarde(repertoire):
+
+    fichier = verifier_sauvegarde(repertoire)
+
+    # Aucune suppression recursive.
+    # Seul clamd.conf peut etre supprime.
+
+    fichier.unlink()
+
+    repertoire.rmdir()
+
+    journal(
+        "Sauvegarde supprimee : "
+        + repertoire.name
+    )
+
+
+# ============================================================
+# Application de la politique de retention
+# ============================================================
+
+def appliquer_retention(simulation=True):
+
+    sauvegardes = inventorier()
+
+    limite = datetime.now() - timedelta(
+        days=RETENTION_JOURS
+    )
+
+    conservees = 0
+
+    supprimables = 0
+
+    supprimees = 0
+
+    print(
+        "Mode : "
+        + ("SIMULATION" if simulation else "NETTOYAGE")
+    )
+
+    print(
+        "Sauvegardes disponibles : "
+        + str(len(sauvegardes))
+    )
+
+    print(
+        "Retention : "
+        + str(RETENTION_JOURS)
+        + " jours"
+    )
+
+    print(
+        "Minimum conserve : "
+        + str(MINIMUM_SAUVEGARDES)
+    )
+
+    print(
+        "Date limite : "
+        + limite.strftime("%Y-%m-%d %H:%M:%S")
+    )
+
+    print()
+
+    for index, sauvegarde in enumerate(sauvegardes):
+
+        identifiant = sauvegarde["identifiant"]
+
+        date_creation = sauvegarde["date_creation"]
+
+        if index < MINIMUM_SAUVEGARDES:
+
+            conservees += 1
+
+            print(
+                "CONSERVER : "
+                + identifiant
+                + " - minimum permanent"
+            )
+
+            continue
+
+        if date_creation >= limite:
+
+            conservees += 1
+
+            print(
+                "CONSERVER : "
+                + identifiant
+                + " - retention 30 jours"
+            )
+
+            continue
+
+        supprimables += 1
+
+        if simulation:
+
+            print(
+                "A SUPPRIMER : " + identifiant
+            )
+
+        else:
+
+            supprimer_sauvegarde(
+                sauvegarde["repertoire"]
+            )
+
+            supprimees += 1
+
+            print(
+                "SUPPRIMEE : " + identifiant
+            )
+
+    print()
+
+    print(
+        "Sauvegardes conservees : "
+        + str(conservees)
+    )
+
+    print(
+        "Sauvegardes supprimables : "
+        + str(supprimables)
+    )
+
+    print(
+        "Sauvegardes supprimees : "
+        + str(supprimees)
+    )
+
+    journal(
+        "Retention antivirus - mode="
+        + ("simulation" if simulation else "nettoyage")
+        + f" - total={len(sauvegardes)}"
+        + f" - conservees={conservees}"
+        + f" - supprimables={supprimables}"
+        + f" - supprimees={supprimees}"
+    )
+
+
+# ============================================================
+# Programme principal
+# ============================================================
+
+def main():
+
+    if os.geteuid() != 0:
+
+        raise PermissionError(
+            "Execution root obligatoire."
+        )
+
+    if len(sys.argv) != 2:
+
+        raise ValueError(
+            "Une seule action est attendue."
+        )
+
+    action = sys.argv[1]
+
+    if action not in ("simuler", "nettoyer"):
+
+        raise ValueError(
+            "Action non autorisee."
+        )
+
+    with open(LOCK, "a") as verrou:
+
+        try:
+
+            fcntl.flock(
+                verrou,
+                fcntl.LOCK_EX | fcntl.LOCK_NB
+            )
+
+        except BlockingIOError:
+
+            raise RuntimeError(
+                "Une operation antivirus est deja en cours."
+            )
+
+        appliquer_retention(
+            simulation=(action == "simuler")
+        )
+
+    return 0
+
+
+# ============================================================
+# Point d'entree
+# ============================================================
+
+if __name__ == "__main__":
+
+    try:
+
+        sys.exit(main())
+
+    except Exception as erreur:
+
+        journal(
+            str(erreur),
+            syslog.LOG_ERR
+        )
+
+        print(
+            "ERREUR : " + str(erreur),
+            file=sys.stderr
+        )
+
+        sys.exit(1)

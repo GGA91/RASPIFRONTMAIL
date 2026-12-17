@@ -1,0 +1,1699 @@
+#!/usr/bin/python3 -I
+
+# ============================================================
+# RASPIFRONTMAIL
+# Administration des parametres antivirus ClamAV
+#
+# Actions :
+#   consulter
+#   modifier
+#   modifier_si_identique
+#
+# Sauvegarde automatique
+# Ecriture atomique
+# Verrouillage exclusif
+# Redemarrage controle
+# Restauration automatique sur erreur
+# Protection SHA-256
+# ============================================================
+
+import os
+import re
+import sys
+import time
+import stat
+import json
+import hmac
+import fcntl
+import shutil
+import syslog
+import hashlib
+import tempfile
+import subprocess
+import socket
+import struct
+
+from pathlib import Path
+from datetime import datetime
+
+
+# ============================================================
+# Configuration generale
+# ============================================================
+
+
+def coder_erreur(erreur, code, secondes=None):
+    erreur.code_frontmail = code
+    erreur.secondes_frontmail = secondes
+    return erreur
+
+
+os.umask(0o077)
+
+CONFIG = Path("/etc/clamav/clamd.conf")
+
+CONFIG_MILTER = Path(
+    "/etc/clamav/clamav-milter.conf"
+)
+
+BACKUPS = Path(
+    "/var/backups/frontmail/antivirus"
+)
+
+LOCK = "/run/frontmail-antivirus.lock"
+
+SOCKET_CLAMD = Path(
+    "/run/clamav/clamd.ctl"
+)
+
+SOCKET_MILTER = Path(
+    "/var/spool/postfix/clamav/clamav-milter.ctl"
+)
+
+MIO = 1024 * 1024
+
+LIMITES = {
+
+    "taille_fichier": (110, 250),
+
+    "taille_analyse": (110, 800),
+
+    "threads": (1, 8),
+
+    "recursion": (10, 30),
+
+    "fichiers": (1000, 20000),
+
+    "temps_analyse": (30, 180)
+}
+
+SERVICES = (
+
+    "clamav-daemon.service",
+
+    "clamav-daemon.socket",
+
+    "clamav-freshclam.service",
+
+    "clamav-milter.service",
+
+    "postfix.service"
+)
+
+ENVIRONNEMENT = {
+
+    "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+
+    "LANG": "C",
+
+    "LC_ALL": "C"
+}
+
+syslog.openlog(
+
+    "frontmail-antivirus-admin",
+
+    syslog.LOG_PID,
+
+    syslog.LOG_AUTH
+)
+
+
+# ============================================================
+# Journalisation
+# ============================================================
+
+def journal(message, priorite=syslog.LOG_INFO):
+
+    syslog.syslog(priorite, message)
+
+
+# ============================================================
+# Execution securisee des commandes systeme
+# ============================================================
+
+def commande(*arguments, timeout=90):
+
+    resultat = subprocess.run(
+
+        list(arguments),
+
+        capture_output=True,
+
+        text=True,
+
+        errors="replace",
+
+        timeout=timeout,
+
+        cwd="/",
+
+        env=ENVIRONNEMENT
+    )
+
+    if resultat.returncode != 0:
+
+        raise coder_erreur(RuntimeError(
+
+            "Echec commande : "
+
+            + " ".join(arguments)
+
+            + " - "
+
+            + (
+
+                resultat.stderr.strip()
+
+                or resultat.stdout.strip()
+
+                or "Erreur inconnue."
+            )
+        ), "commande_echec")
+
+    return resultat.stdout.strip()
+
+
+# ============================================================
+# Verification des repertoires
+# ============================================================
+
+def verifier_repertoire(chemin):
+
+    informations = chemin.lstat()
+
+    if not stat.S_ISDIR(informations.st_mode):
+
+        raise coder_erreur(RuntimeError(
+
+            "Repertoire non valide : "
+
+            + str(chemin)
+        ), "fichier_invalide")
+
+    if informations.st_uid != 0:
+
+        raise coder_erreur(RuntimeError(
+
+            "Proprietaire incorrect : "
+
+            + str(chemin)
+        ), "permissions_invalides")
+
+    if informations.st_mode & 0o022:
+
+        raise coder_erreur(RuntimeError(
+
+            "Permissions dangereuses : "
+
+            + str(chemin)
+        ), "permissions_invalides")
+
+    return informations
+
+
+# ============================================================
+# Lecture securisee des fichiers
+# ============================================================
+
+def lire_fichier(chemin):
+
+    chemin = Path(chemin)
+
+    informations = chemin.lstat()
+
+    if not stat.S_ISREG(informations.st_mode):
+
+        raise coder_erreur(RuntimeError(
+
+            "Fichier non valide : "
+
+            + str(chemin)
+        ), "fichier_invalide")
+
+    if informations.st_uid != 0:
+
+        raise coder_erreur(RuntimeError(
+
+            "Proprietaire incorrect : "
+
+            + str(chemin)
+        ), "permissions_invalides")
+
+    if informations.st_mode & 0o022:
+
+        raise coder_erreur(RuntimeError(
+
+            "Permissions dangereuses : "
+
+            + str(chemin)
+        ), "permissions_invalides")
+
+    if informations.st_size > MIO:
+
+        raise coder_erreur(RuntimeError(
+
+            "Fichier trop volumineux : "
+
+            + str(chemin)
+        ), "fichier_invalide")
+
+    return chemin.read_text(
+        encoding="utf-8"
+    )
+
+
+# ============================================================
+# Extraction d'une directive de configuration
+# ============================================================
+
+def extraire(contenu, directive):
+
+    valeurs = re.findall(
+
+        r"^[ \t]*"
+
+        + re.escape(directive)
+
+        + r"[ \t]+([^ \t\r\n#]+)"
+          r"[ \t]*(?:#[^\n]*)?$",
+
+        contenu,
+
+        flags=re.MULTILINE
+    )
+
+    if len(valeurs) != 1:
+
+        raise coder_erreur(RuntimeError(
+
+            "Directive absente ou multiple : "
+
+            + directive
+        ), "configuration_invalide")
+
+    return valeurs[0]
+
+
+# ============================================================
+# Conversion des tailles en octets
+# ============================================================
+
+def taille_octets(valeur):
+
+    correspondance = re.fullmatch(
+
+        r"([0-9]+)([KMG]?)",
+
+        valeur.upper()
+    )
+
+    if not correspondance:
+
+        raise coder_erreur(ValueError(
+
+            "Taille invalide : "
+
+            + valeur
+        ), "parametres_invalides")
+
+    nombre = int(
+        correspondance.group(1)
+    )
+
+    unite = correspondance.group(2)
+
+    multiplicateurs = {
+
+        "": 1,
+
+        "K": 1024,
+
+        "M": MIO,
+
+        "G": 1024 * MIO
+    }
+
+    return nombre * multiplicateurs[unite]
+
+
+# ============================================================
+# Lecture des parametres antivirus
+# ============================================================
+
+def lire_parametres():
+
+    contenu = lire_fichier(CONFIG)
+
+    return {
+
+        "taille_fichier_octets":
+
+            taille_octets(
+
+                extraire(
+                    contenu,
+                    "MaxFileSize"
+                )
+            ),
+
+        "taille_analyse_octets":
+
+            taille_octets(
+
+                extraire(
+                    contenu,
+                    "MaxScanSize"
+                )
+            ),
+
+        "threads":
+
+            int(
+
+                extraire(
+                    contenu,
+                    "MaxThreads"
+                )
+            ),
+
+        "recursion":
+
+            int(
+
+                extraire(
+                    contenu,
+                    "MaxRecursion"
+                )
+            ),
+
+        "fichiers":
+
+            int(
+
+                extraire(
+                    contenu,
+                    "MaxFiles"
+                )
+            ),
+
+        "temps_analyse_ms":
+
+            int(
+
+                extraire(
+                    contenu,
+                    "MaxScanTime"
+                )
+            ),
+
+        "taille_flux_octets":
+
+            taille_octets(
+
+                extraire(
+                    contenu,
+                    "StreamMaxLength"
+                )
+            ),
+
+        "permissions_socket":
+
+            extraire(
+                contenu,
+                "LocalSocketMode"
+            )
+    }
+
+
+# ============================================================
+# Taille maximale des messages Postfix
+# ============================================================
+
+def taille_postfix():
+
+    resultat = commande(
+
+        "/usr/sbin/postconf",
+
+        "-h",
+
+        "message_size_limit"
+    )
+
+    if not re.fullmatch(
+        r"[0-9]+",
+        resultat
+    ):
+
+        raise coder_erreur(RuntimeError(
+
+            "Taille maximale Postfix invalide."
+        ), "postfix_taille_incompatible")
+
+    valeur = int(resultat)
+
+    if valeur <= 0:
+
+        raise coder_erreur(RuntimeError(
+
+            "Taille maximale Postfix non bornee."
+        ), "postfix_taille_incompatible")
+
+    return valeur
+
+
+# ============================================================
+# Taille maximale du Milter antivirus
+# ============================================================
+
+def taille_milter():
+
+    contenu = lire_fichier(
+        CONFIG_MILTER
+    )
+
+    return taille_octets(
+
+        extraire(
+            contenu,
+            "MaxFileSize"
+        )
+    )
+
+
+# ============================================================
+# Validation des arguments
+# ============================================================
+
+def valider_arguments(args):
+
+    if len(args) != 6:
+
+        raise coder_erreur(ValueError(
+
+            "Six parametres attendus."
+        ), "parametres_invalides")
+
+    valeurs = {}
+
+    for (nom, limites), valeur in zip(
+
+        LIMITES.items(),
+
+        args
+    ):
+
+        if not re.fullmatch(
+
+            r"[0-9]{1,6}",
+
+            valeur
+        ):
+
+            raise coder_erreur(ValueError(
+
+                "Valeur invalide : "
+
+                + nom
+            ), "parametres_invalides")
+
+        valeur = int(valeur)
+
+        minimum, maximum = limites
+
+        if not minimum <= valeur <= maximum:
+
+            raise coder_erreur(ValueError(
+
+                f"{nom} doit etre compris "
+
+                f"entre {minimum} et {maximum}."
+            ), "parametres_invalides")
+
+        valeurs[nom] = valeur
+
+    taille_fichier = (
+
+        valeurs["taille_fichier"] * MIO
+    )
+
+    taille_analyse = (
+
+        valeurs["taille_analyse"] * MIO
+    )
+
+    taille_message = taille_postfix()
+
+    actuels = lire_parametres()
+
+    if taille_analyse < taille_fichier:
+
+        raise coder_erreur(ValueError(
+
+            "MaxScanSize ne peut pas etre "
+
+            "inferieur a MaxFileSize."
+        ), "limites_incoherentes")
+
+    if taille_fichier < taille_message:
+
+        raise coder_erreur(ValueError(
+
+            "MaxFileSize est inferieur a la "
+
+            "taille maximale acceptee par Postfix."
+        ), "postfix_taille_incompatible")
+
+    if (
+
+        taille_fichier
+
+        < actuels["taille_flux_octets"]
+
+    ):
+
+        raise coder_erreur(ValueError(
+
+            "MaxFileSize ne peut pas etre "
+
+            "inferieur a StreamMaxLength."
+        ), "flux_incompatible")
+
+    if (
+
+        actuels["taille_flux_octets"]
+
+        < taille_message
+
+    ):
+
+        raise coder_erreur(ValueError(
+
+            "StreamMaxLength est insuffisant "
+
+            "par rapport a Postfix."
+        ), "postfix_taille_incompatible")
+
+    if taille_milter() < taille_message:
+
+        raise coder_erreur(ValueError(
+
+            "MaxFileSize du Milter est "
+
+            "insuffisant par rapport a Postfix."
+        ), "milter_taille_incompatible")
+
+    return {
+
+        "taille_fichier_octets":
+
+            taille_fichier,
+
+        "taille_analyse_octets":
+
+            taille_analyse,
+
+        "threads":
+
+            valeurs["threads"],
+
+        "recursion":
+
+            valeurs["recursion"],
+
+        "fichiers":
+
+            valeurs["fichiers"],
+
+        "temps_analyse_ms":
+
+            valeurs["temps_analyse"] * 1000,
+
+        "taille_flux_octets":
+
+            actuels["taille_flux_octets"],
+
+        "permissions_socket":
+
+            actuels["permissions_socket"]
+    }
+
+
+# ============================================================
+# Remplacement unique d'une directive
+# ============================================================
+
+def remplacer_unique(contenu, directive, valeur):
+
+    modele = (
+
+        r"^([ \t]*"
+
+        + re.escape(directive)
+
+        + r"[ \t]+)"
+
+          r"([^ \t\r\n#]+)"
+
+          r"([ \t]*(?:#[^\n]*)?)$"
+    )
+
+    def remplacement(correspondance):
+
+        return (
+
+            correspondance.group(1)
+
+            + str(valeur)
+
+            + correspondance.group(3)
+        )
+
+    resultat, nombre = re.subn(
+
+        modele,
+
+        remplacement,
+
+        contenu,
+
+        flags=re.MULTILINE
+    )
+
+    if nombre != 1:
+
+        raise coder_erreur(RuntimeError(
+
+            "Remplacement impossible : "
+
+            + directive
+        ), "configuration_invalide")
+
+    return resultat
+
+
+# ============================================================
+# Construction de la nouvelle configuration
+# ============================================================
+
+def construire_configuration(contenu, parametres):
+
+    valeurs = {
+
+        "MaxFileSize":
+
+            str(
+
+                parametres["taille_fichier_octets"]
+
+                // MIO
+
+            ) + "M",
+
+        "MaxScanSize":
+
+            str(
+
+                parametres["taille_analyse_octets"]
+
+                // MIO
+
+            ) + "M",
+
+        "MaxThreads":
+
+            parametres["threads"],
+
+        "MaxRecursion":
+
+            parametres["recursion"],
+
+        "MaxFiles":
+
+            parametres["fichiers"],
+
+        "MaxScanTime":
+
+            parametres["temps_analyse_ms"]
+    }
+
+    resultat = contenu
+
+    for directive, valeur in valeurs.items():
+
+        resultat = remplacer_unique(
+
+            resultat,
+
+            directive,
+
+            valeur
+        )
+
+    return resultat
+
+
+# ============================================================
+# Ecriture atomique du fichier de configuration
+# ============================================================
+
+def ecrire_fichier(chemin, contenu):
+
+    chemin = Path(chemin)
+
+    verifier_repertoire(
+        chemin.parent
+    )
+
+    informations = chemin.lstat()
+
+    if not stat.S_ISREG(informations.st_mode):
+
+        raise coder_erreur(RuntimeError(
+
+            "Fichier destination non valide."
+        ), "fichier_invalide")
+
+    if (
+
+        informations.st_uid != 0
+
+        or informations.st_mode & 0o022
+
+    ):
+
+        raise coder_erreur(RuntimeError(
+
+            "Permissions destination incorrectes."
+        ), "permissions_invalides")
+
+    if isinstance(contenu, str):
+
+        contenu = contenu.encode("utf-8")
+
+    descripteur, temporaire = tempfile.mkstemp(
+
+        prefix=".frontmail-antivirus-",
+
+        dir=str(chemin.parent)
+    )
+
+    try:
+
+        with os.fdopen(
+
+            descripteur,
+
+            "wb"
+
+        ) as fichier:
+
+            os.fchown(
+
+                fichier.fileno(),
+
+                informations.st_uid,
+
+                informations.st_gid
+            )
+
+            os.fchmod(
+
+                fichier.fileno(),
+
+                stat.S_IMODE(
+
+                    informations.st_mode
+                )
+            )
+
+            fichier.write(contenu)
+
+            fichier.flush()
+
+            os.fsync(
+                fichier.fileno()
+            )
+
+        os.replace(
+
+            temporaire,
+
+            chemin
+        )
+
+        repertoire = os.open(
+
+            chemin.parent,
+
+            os.O_RDONLY | os.O_DIRECTORY
+        )
+
+        try:
+
+            os.fsync(repertoire)
+
+        finally:
+
+            os.close(repertoire)
+
+    finally:
+
+        if os.path.exists(temporaire):
+
+            os.unlink(temporaire)
+
+
+# ============================================================
+# Creation d'une sauvegarde
+# ============================================================
+
+def creer_sauvegarde():
+
+    verifier_repertoire(BACKUPS)
+
+    prefixe = datetime.now().strftime(
+
+        "%Y%m%d-%H%M%S-"
+    )
+
+    repertoire = Path(
+
+        tempfile.mkdtemp(
+
+            prefix=prefixe,
+
+            dir=str(BACKUPS)
+        )
+    )
+
+    sauvegarde = repertoire / "clamd.conf"
+
+    shutil.copy2(
+
+        CONFIG,
+
+        sauvegarde
+    )
+
+    with sauvegarde.open("rb") as fichier:
+
+        os.fsync(
+            fichier.fileno()
+        )
+
+    for chemin in (repertoire, BACKUPS):
+
+        descripteur = os.open(
+
+            chemin,
+
+            os.O_RDONLY | os.O_DIRECTORY
+        )
+
+        try:
+
+            os.fsync(descripteur)
+
+        finally:
+
+            os.close(descripteur)
+
+    journal(
+
+        "Sauvegarde : "
+
+        + str(repertoire)
+    )
+
+    return sauvegarde
+
+
+# ============================================================
+# Verification des sockets Unix
+# ============================================================
+
+def verifier_socket(chemin):
+
+    informations = chemin.lstat()
+
+    if not stat.S_ISSOCK(informations.st_mode):
+
+        raise coder_erreur(RuntimeError(
+
+            "Socket Unix invalide : "
+
+            + str(chemin)
+        ), "configuration_invalide")
+
+    permissions = stat.S_IMODE(
+
+        informations.st_mode
+    )
+
+    if permissions != 0o660:
+
+        raise coder_erreur(RuntimeError(
+
+            "Permissions du socket incorrectes : "
+
+            + str(chemin)
+        ), "permissions_invalides")
+
+
+# ============================================================
+# Verification des services antivirus
+# ============================================================
+
+def verifier_services():
+
+    for service in SERVICES:
+
+        commande(
+
+            "/usr/bin/systemctl",
+
+            "is-active",
+
+            "--quiet",
+
+            service
+        )
+
+    verifier_socket(SOCKET_CLAMD)
+
+    verifier_socket(SOCKET_MILTER)
+
+    for utilisateur in (
+
+        "clamav",
+
+        "frontmail"
+
+    ):
+
+        resultat = commande(
+
+            "/usr/sbin/runuser",
+
+            "-u",
+
+            utilisateur,
+
+            "--",
+
+            "/usr/bin/clamdscan",
+
+            "--ping=5",
+
+            timeout=30
+        )
+
+        if "PONG" not in resultat.splitlines():
+
+            raise coder_erreur(RuntimeError(
+
+                "Absence de PONG pour "
+
+                + utilisateur
+            ), "moteur_indisponible")
+
+    journal(
+
+        "Services antivirus operationnels."
+    )
+
+
+# ============================================================
+# Verification de la configuration
+# ============================================================
+
+def verifier_configuration():
+
+    # Inventaire et lecture des configurations ClamAV.
+    # Ce controle ne remplace pas un demarrage reel.
+
+    commande(
+
+        "/usr/bin/clamconf",
+
+        "-n",
+
+        timeout=60
+    )
+
+    parametres = lire_parametres()
+
+    if (
+
+        parametres["taille_analyse_octets"]
+
+        < parametres["taille_fichier_octets"]
+
+    ):
+
+        raise coder_erreur(RuntimeError(
+
+            "Limites antivirus incoherentes."
+        ), "limites_incoherentes")
+
+    if parametres["permissions_socket"] != "660":
+
+        raise coder_erreur(RuntimeError(
+
+            "Permissions socket non conformes."
+        ), "permissions_invalides")
+
+
+# ============================================================
+# Attente de disponibilite du moteur
+# ============================================================
+
+def analyser_flux_clamd(donnees, timeout=30):
+
+    requete = (
+        b"zINSTREAM\x00"
+        + struct.pack("!I", len(donnees))
+        + donnees
+        + struct.pack("!I", 0)
+    )
+
+    echeance = time.monotonic() + timeout
+
+    with socket.socket(
+        socket.AF_UNIX,
+        socket.SOCK_STREAM
+    ) as connexion:
+
+        def ajuster_delai():
+
+            restant = echeance - time.monotonic()
+
+            if restant <= 0:
+                raise coder_erreur(TimeoutError(
+                    "Delai de communication ClamAV depasse."
+                ), "delai_depasse")
+
+            connexion.settimeout(restant)
+
+        ajuster_delai()
+        connexion.connect(str(SOCKET_CLAMD))
+
+        ajuster_delai()
+        connexion.sendall(requete)
+
+        reponse = bytearray()
+
+        while len(reponse) < 65536:
+
+            ajuster_delai()
+
+            bloc = connexion.recv(4096)
+
+            if not bloc:
+                break
+
+            reponse.extend(bloc)
+
+            if b"\x00" in reponse:
+
+                return bytes(
+                    reponse.split(b"\x00", 1)[0]
+                ).decode(
+                    "utf-8",
+                    errors="replace"
+                )
+
+        raise coder_erreur(RuntimeError(
+            "Reponse ClamAV incomplete ou invalide."
+        ), "reponse_invalide")
+
+
+# ============================================================
+# Attente de disponibilite reelle du moteur
+# ============================================================
+
+def attendre_moteur(timeout=420):
+
+    debut = time.monotonic()
+
+    echeance = debut + timeout
+
+    contenu_sain = (
+        b"RASPIFRONTMAIL - Test de disponibilite antivirus."
+    )
+
+    signature_eicar = (
+        b"X5O!P%@AP[4\\PZX54(P^)7CC)7}"
+        b"$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+    )
+
+    if len(signature_eicar) != 68:
+
+        raise coder_erreur(RuntimeError(
+            "Signature EICAR incorrecte."
+        ), "eicar_echec")
+
+    journal(
+        "Attente de disponibilite reelle du moteur ClamAV."
+    )
+
+    derniere_erreur = "Moteur non disponible."
+
+    while time.monotonic() < echeance:
+
+        try:
+
+            restant = echeance - time.monotonic()
+
+            if restant <= 0:
+                break
+
+            reponse = analyser_flux_clamd(
+                contenu_sain,
+                timeout=min(30, restant)
+            )
+
+            if reponse != "stream: OK":
+
+                raise coder_erreur(RuntimeError(
+                    "Analyse contenu sain : " + reponse
+                ), "erreur_generique")
+
+            journal(
+                "Analyse de contenu sain : OK."
+            )
+
+            restant = echeance - time.monotonic()
+
+            if restant <= 0:
+                break
+
+            reponse = analyser_flux_clamd(
+                signature_eicar,
+                timeout=min(30, restant)
+            )
+
+            if (
+                "EICAR" not in reponse.upper()
+                or not reponse.endswith(" FOUND")
+            ):
+
+                raise coder_erreur(RuntimeError(
+                    "Detection EICAR incorrecte : "
+                    + reponse
+                ), "eicar_echec")
+
+            journal(
+                "Test de disponibilite EICAR : "
+                + reponse
+            )
+
+            duree = time.monotonic() - debut
+
+            journal(
+                f"Moteur ClamAV reellement operationnel "
+                f"apres {duree:.1f} secondes."
+            )
+
+            return
+
+        except (
+            OSError,
+            RuntimeError
+        ) as erreur:
+
+            derniere_erreur = str(erreur)
+
+        restant = echeance - time.monotonic()
+
+        if restant > 0:
+            time.sleep(min(2, restant))
+
+    raise coder_erreur(RuntimeError(
+        "Moteur ClamAV non operationnel "
+        "dans le delai imparti : "
+        + derniere_erreur
+    ), "moteur_indisponible")
+
+
+# ============================================================
+# Redemarrage controle des services
+# ============================================================
+
+def redemarrer_services():
+
+    journal(
+
+        "Redemarrage controle de ClamAV."
+    )
+
+    commande(
+
+        "/usr/bin/systemctl",
+
+        "stop",
+
+        "clamav-milter.service",
+
+        timeout=360
+    )
+
+    commande(
+
+        "/usr/bin/systemctl",
+
+        "restart",
+
+        "clamav-daemon.service",
+
+        timeout=600
+    )
+
+    # Attendre le chargement du moteur
+
+    attendre_moteur()
+
+    commande(
+
+        "/usr/bin/systemctl",
+
+        "start",
+
+        "clamav-milter.service",
+
+        timeout=360
+    )
+
+    verifier_services()
+
+
+# ============================================================
+# Modification des parametres antivirus
+# ============================================================
+
+def modifier(parametres):
+
+    actuels = lire_parametres()
+
+    # Ne rien modifier si les valeurs sont identiques.
+
+    if parametres == actuels:
+
+        print(
+
+            "OK Aucun changement necessaire."
+        )
+        sys.stdout.flush()
+        sys.stderr.flush()
+        print("FRONTMAIL_MESSAGE=aucun_changement", flush=True)
+
+        return
+
+    # Verification de la production avant modification.
+
+    verifier_services()
+
+    contenu_original = CONFIG.read_bytes()
+
+    contenu = lire_fichier(CONFIG)
+
+    nouveau_contenu = construire_configuration(
+
+        contenu,
+
+        parametres
+    )
+
+    # Sauvegarde obligatoire avant toute ecriture.
+
+    sauvegarde = creer_sauvegarde()
+
+    if sauvegarde.read_bytes() != contenu_original:
+
+        raise coder_erreur(RuntimeError(
+
+            "Sauvegarde non conforme. "
+
+            "Modification annulee."
+        ), "sauvegarde_invalide")
+
+    journal(
+
+        "Anciens parametres : "
+
+        + json.dumps(actuels)
+    )
+
+    journal(
+
+        "Nouveaux parametres : "
+
+        + json.dumps(parametres)
+    )
+
+    redemarrage_demande = False
+
+    try:
+
+        # Remplacement atomique de la configuration.
+
+        ecrire_fichier(
+
+            CONFIG,
+
+            nouveau_contenu
+        )
+
+        verifier_configuration()
+
+        if lire_parametres() != parametres:
+
+            raise coder_erreur(RuntimeError(
+
+                "Parametres enregistres non conformes."
+            ), "configuration_invalide")
+
+        redemarrage_demande = True
+
+        redemarrer_services()
+
+    except Exception as erreur:
+
+        journal(
+
+            "Echec modification antivirus : "
+
+            + str(erreur),
+
+            syslog.LOG_ERR
+        )
+
+        journal(
+
+            "Restauration automatique : "
+
+            + str(sauvegarde),
+
+            syslog.LOG_WARNING
+        )
+
+        try:
+
+            # Restaurer exactement le contenu original.
+
+            ecrire_fichier(
+
+                CONFIG,
+
+                contenu_original
+            )
+
+            if CONFIG.read_bytes() != contenu_original:
+
+                raise coder_erreur(RuntimeError(
+
+                    "Contenu restaure non conforme."
+                ), "erreur_generique")
+
+            verifier_configuration()
+
+            if redemarrage_demande:
+
+                redemarrer_services()
+
+            else:
+
+                verifier_services()
+
+        except Exception as erreur_restauration:
+
+            journal(
+
+                "Echec restauration automatique : "
+
+                + str(erreur_restauration),
+
+                syslog.LOG_CRIT
+            )
+
+            raise coder_erreur(RuntimeError(
+
+                "Restauration non confirmee. "
+
+                "Intervention administrateur necessaire. "
+
+                "Sauvegarde disponible : "
+
+                + str(sauvegarde)
+
+            ), "restauration_non_confirmee") from erreur_restauration
+
+        journal(
+
+            "Configuration precedente restauree.",
+
+            syslog.LOG_WARNING
+        )
+
+        raise coder_erreur(RuntimeError(
+
+            "Configuration precedente restauree. "
+
+            "Modification annulee."
+
+        ), "restauration_ok") from erreur
+
+    journal(
+
+        "Parametres antivirus modifies avec succes."
+    )
+
+    print(
+
+        "OK Parametres enregistres."
+    )
+    sys.stdout.flush()
+    sys.stderr.flush()
+    print("FRONTMAIL_MESSAGE=parametres_ok", flush=True)
+
+
+# ============================================================
+# Calcul SHA-256 de la configuration
+# ============================================================
+
+def empreinte_configuration():
+
+    # Verifier le fichier avant de calculer son empreinte.
+
+    lire_fichier(CONFIG)
+
+    return hashlib.sha256(
+
+        CONFIG.read_bytes()
+
+    ).hexdigest()
+
+
+# ============================================================
+# Verification de l'empreinte attendue
+# ============================================================
+
+def verifier_empreinte(empreinte_attendue):
+
+    if not re.fullmatch(
+
+        r"[a-f0-9]{64}",
+
+        empreinte_attendue
+    ):
+
+        raise coder_erreur(ValueError(
+
+            "Empreinte SHA-256 invalide."
+        ), "empreinte_invalide")
+
+    empreinte_actuelle = (
+
+        empreinte_configuration()
+    )
+
+    if not hmac.compare_digest(
+
+        empreinte_attendue,
+
+        empreinte_actuelle
+    ):
+
+        journal(
+
+            "Restauration refusee : "
+
+            "configuration modifiee depuis "
+
+            "la comparaison.",
+
+            syslog.LOG_WARNING
+        )
+
+        raise coder_erreur(RuntimeError(
+
+            "Configuration modifiee depuis "
+
+            "la comparaison. "
+
+            "Actualiser la comparaison "
+
+            "avant de poursuivre."
+        ), "comparaison_obsolete")
+
+    journal(
+
+        "Empreinte SHA-256 verifiee : "
+
+        + empreinte_actuelle
+    )
+
+
+# ============================================================
+# Programme principal
+# ============================================================
+
+def main():
+
+    if os.geteuid() != 0:
+
+        raise coder_erreur(PermissionError(
+
+            "Execution root obligatoire."
+        ), "action_invalide")
+
+    if len(sys.argv) < 2:
+
+        raise coder_erreur(ValueError(
+
+            "Action manquante."
+        ), "action_invalide")
+
+    action = sys.argv[1]
+
+    # Toutes les actions utilisent le verrou commun.
+
+    with open(LOCK, "a") as verrou:
+
+        fcntl.flock(
+
+            verrou,
+
+            fcntl.LOCK_EX
+        )
+
+        # ----------------------------------------------------
+        # Consultation classique
+        # ----------------------------------------------------
+
+        if action == "consulter":
+
+            if len(sys.argv) != 2:
+
+                raise coder_erreur(ValueError(
+
+                    "Parametres supplementaires interdits."
+                ), "parametres_invalides")
+
+            print(
+
+                json.dumps(
+
+                    lire_parametres()
+                )
+            )
+
+        # ----------------------------------------------------
+        # Modification classique
+        # ----------------------------------------------------
+
+        elif action == "modifier":
+
+            parametres = valider_arguments(
+
+                sys.argv[2:]
+            )
+
+            modifier(parametres)
+
+        # ----------------------------------------------------
+        # Modification conditionnelle avec SHA-256
+        # ----------------------------------------------------
+
+        elif action == "modifier_si_identique":
+
+            if len(sys.argv) != 9:
+
+                raise coder_erreur(ValueError(
+
+                    "Une empreinte et six "
+
+                    "parametres attendus."
+                ), "parametres_invalides")
+
+            empreinte_attendue = sys.argv[2]
+
+            # Verification sous verrou exclusif.
+
+            verifier_empreinte(
+
+                empreinte_attendue
+            )
+
+            parametres = valider_arguments(
+
+                sys.argv[3:]
+            )
+
+            modifier(parametres)
+
+        # ----------------------------------------------------
+        # Action inconnue
+        # ----------------------------------------------------
+
+        else:
+
+            raise coder_erreur(ValueError(
+
+                "Action non autorisee."
+            ), "action_invalide")
+
+
+# ============================================================
+# Point d'entree du script
+# ============================================================
+
+if __name__ == "__main__":
+
+    try:
+
+        main()
+
+    except Exception as erreur:
+
+        journal(
+
+            str(erreur),
+
+            syslog.LOG_ERR
+        )
+
+        print(
+
+            "ERREUR : " + str(erreur),
+
+            file=sys.stderr
+        )
+
+        code = getattr(erreur, "code_frontmail", "erreur_generique")
+        secondes = getattr(erreur, "secondes_frontmail", None)
+        suffixe = "|" + str(secondes) if secondes is not None else ""
+        print("FRONTMAIL_CODE_ERREUR=" + code + suffixe, file=sys.stderr, flush=True)
+        sys.exit(1)

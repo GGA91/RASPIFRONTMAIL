@@ -1,0 +1,12 @@
+[Unit]
+Description=RASPIFRONTMAIL - Nettoyage quotidien des sauvegardes antivirus
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+AccuracySec=1s
+Unit=frontmail-retention-antivirus.service
+
+[Install]
+WantedBy=timers.target
+

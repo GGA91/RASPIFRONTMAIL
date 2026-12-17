@@ -1,0 +1,113 @@
+#!/usr/bin/python3 -I
+"""Etat RBL public au serveur Web et diagnostics sans privilege."""
+import grp
+import json
+import os
+import stat
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, "/usr/local/lib/frontmail")
+import rbl_metier as metier
+import rbl_transaction as transaction
+
+VERSION = 1
+REPERTOIRE = Path("/var/lib/frontmail/rbl-web")
+ETAT = REPERTOIRE / "etat.json"
+AGE_MAX = 180
+os.umask(0o077)
+
+
+def resultats(donnees, code=0):
+    print(json.dumps(donnees, ensure_ascii=False, indent=4))
+    return code
+
+
+def groupe_web():
+    return grp.getgrnam("www-data").gr_gid
+
+
+def verifier_repertoire():
+    info = REPERTOIRE.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_gid != groupe_web() or stat.S_IMODE(info.st_mode) != 0o750:
+        raise RuntimeError("Repertoire de publication non securise")
+
+
+def publier():
+    if os.geteuid() != 0:
+        raise PermissionError("Publication reservee a root")
+    transaction.repertoire(REPERTOIRE.parent, prive=False)
+    if not os.path.lexists(REPERTOIRE):
+        REPERTOIRE.mkdir(mode=0o750)
+        os.chown(REPERTOIRE, 0, groupe_web())
+        os.chmod(REPERTOIRE, 0o750)
+        transaction.synchroniser(REPERTOIRE.parent)
+    verifier_repertoire()
+    with transaction.verrou():
+        etat = transaction.etat()
+        donnees = {
+            "version": VERSION,
+            "date_collecte": int(time.time()),
+            "initialise": etat["initialise"],
+            "transaction_presente": etat["transaction_presente"],
+            "configuration": None,
+            "postfix_conforme": None,
+            "brouillon": False,
+        }
+        if etat["initialise"] and not etat["transaction_presente"]:
+            configuration = metier.valider(etat["configuration_appliquee"])
+            donnees["configuration"] = configuration
+            donnees["postfix_conforme"] = metier.simuler(configuration)["conforme"]
+            try:
+                donnees["brouillon"] = metier.lire_configuration() != configuration
+            except (OSError, ValueError):
+                donnees["brouillon"] = True
+        transaction.atomique(ETAT, transaction.json_bytes(donnees), 0, groupe_web(), 0o640)
+    return resultats({"publie": True, "date_collecte": donnees["date_collecte"]})
+
+
+def lire_configuration_publiee():
+    verifier_repertoire()
+    info = ETAT.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != groupe_web()
+            or stat.S_IMODE(info.st_mode) != 0o640 or info.st_size > 262144):
+        raise RuntimeError("Etat publie non securise")
+    with ETAT.open(encoding="utf-8") as fichier:
+        etat = json.load(fichier, object_pairs_hook=metier.sans_doublons)
+    age = time.time() - etat["date_collecte"]
+    if (etat["version"] != VERSION or not 0 <= age <= AGE_MAX
+            or not etat["initialise"] or etat["transaction_presente"]
+            or not etat["postfix_conforme"]):
+        raise RuntimeError("Etat RBL indisponible, divergent ou ancien")
+    return metier.valider(etat["configuration"])
+
+
+def principal(arguments):
+    if arguments == ["publier"]:
+        return publier()
+    if len(arguments) != 2 or arguments[0] not in ("tester", "rechercher"):
+        raise ValueError("Commande interdite")
+    configuration = lire_configuration_publiee()
+    action, valeur = arguments
+    if action == "tester":
+        selection = [f for f in configuration["fournisseurs"] if f["id"] == valeur]
+        if len(selection) != 1:
+            raise ValueError("Fournisseur inconnu")
+        donnees = [metier.tester_fournisseur(selection[0])]
+        conforme = donnees[0]["conforme"]
+    else:
+        actifs = [f for f in configuration["fournisseurs"] if f["actif"]]
+        if not actifs:
+            raise ValueError("Aucun fournisseur actif")
+        donnees = metier.rechercher(valeur, actifs)
+        conforme = all(r["etat"] in ("repertorie", "non_repertorie") for r in donnees)
+    return resultats({"action": action, "valeur": valeur, "conforme": conforme, "fournisseurs": donnees}, 0 if conforme else 1)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(principal(sys.argv[1:]))
+    except Exception as erreur:
+        print(str(erreur), file=sys.stderr)
+        sys.exit(2)

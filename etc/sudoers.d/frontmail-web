@@ -1,0 +1,12 @@
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-gestion-destinataires
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-gestion-file
+www-data ALL=(spamass-milter) NOPASSWD: /usr/local/sbin/frontmail-apprentissage-bayes spam
+www-data ALL=(spamass-milter) NOPASSWD: /usr/local/sbin/frontmail-apprentissage-bayes ham
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-parametres-antispam consulter
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-parametres-antispam modifier *
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-gestion-listes liste blanche
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-gestion-listes liste noire
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-gestion-listes ajout blanche *
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-gestion-listes ajout noire *
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-gestion-listes suppression blanche *
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-gestion-listes suppression noire *

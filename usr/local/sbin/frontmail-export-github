@@ -1,0 +1,513 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+RASPIFRONTMAIL - Export selectif des sources GitHub
+Version 1.4.0
+
+Aucune modification des fichiers de production.
+Aucun commit ni push automatique.
+"""
+
+import argparse
+import hashlib
+import os
+import pwd
+import re
+import stat
+import sys
+import tempfile
+
+from pathlib import Path
+
+
+VERSION = "1.4.0"
+
+LISTE = Path("/etc/frontmail/github-export.list")
+
+RACINES_AUTORISEES = (
+    "/var/www/raspifrontmail/includes/",
+    "/var/www/raspifrontmail/public_html/",
+    "/usr/local/sbin/frontmail-",
+    "/etc/systemd/system/",
+    "/etc/sudoers.d/frontmail-",
+)
+
+FICHIERS_AUTORISES = (
+    "/usr/local/lib/frontmail/rbl_metier.py",
+    "/usr/local/lib/frontmail/rbl_transaction.py",
+    "/opt/raspifrontmail/bayes/collecteur_bayes.php",
+    "/opt/raspifrontmail/scripts/analyse_clamav.php",
+    "/opt/raspifrontmail/scripts/analyse_spamassassin.php",
+    "/opt/raspifrontmail/scripts/collecteur_journaux.php",
+    "/opt/raspifrontmail/scripts/collecteur.php",
+    "/opt/raspifrontmail/scripts/collecteur_systeme.php",
+    "/opt/raspifrontmail/scripts/configuration.example.php",
+    "/opt/raspifrontmail/scripts/connexion.example.php",
+    "/opt/raspifrontmail/scripts/gestion_journaux.php",
+    "/opt/raspifrontmail/sql/schema.sql",
+    "/var/www/raspifrontmail/config/application.example.php",
+    "/var/www/raspifrontmail/config/database.example.php",
+    "/var/www/raspifrontmail/config/langues.php",
+    "/usr/local/lib/frontmail/routage_metier.py",
+    "/usr/local/lib/frontmail/routage_nettoyage.py",
+    "/usr/local/lib/frontmail/routage_transaction.py",
+    "/usr/local/lib/frontmail/supervision/en.json",
+    "/usr/local/lib/frontmail/supervision/fr.json",
+    "/usr/local/sbin/monitor-raspifrontmail.py",
+    "/etc/frontmail/github-export.list",
+)
+
+MOTIFS_INTERDITS = (
+    r"(?:^|/)__pycache__(?:/|$)",
+    r"\.py[co]$",
+    r"\.backup$",
+    r"\.old$",
+    r"\.bak$",
+    r"\.original$",
+    r"\.validated$",
+    r"\.orig$",
+    r"\.avant-",
+    r"\.v[0-9]",
+    r"\.db$",
+    r"\.pem$",
+    r"\.key$",
+    r"\.crt$",
+)
+
+CONTROLES = {
+    "Cle privee":
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+
+    "Adresse email":
+        r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}",
+
+    "Adresse IP privee":
+        r"\b(?:192\.168\.\d{1,3}\.\d{1,3}"
+        r"|10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+        r"|172\.(?:1[6-9]|2\d|3[01])"
+        r"\.\d{1,3}\.\d{1,3})\b",
+
+    "Identifiant ou secret litteral":
+        r"""(?:password|passwd|secret|token|api_key|db_pass)"""
+        r"""\s*[:=]\s*["'][^"'\r\n]+["']""",
+
+    "Chemin utilisateur local":
+        r"/home/[a-zA-Z0-9_-]+/",
+}
+
+
+def arguments():
+
+    parser = argparse.ArgumentParser(
+        description="Export selectif RASPIFRONTMAIL"
+    )
+
+    modes = parser.add_mutually_exclusive_group(
+        required=True
+    )
+
+    modes.add_argument(
+        "--simulation",
+        action="store_true"
+    )
+
+    modes.add_argument(
+        "--export",
+        action="store_true"
+    )
+
+    modes.add_argument(
+        "--verification",
+        action="store_true"
+    )
+
+    parser.add_argument(
+        "--depot",
+        required=True,
+        type=Path
+    )
+
+    return parser.parse_args()
+
+
+def sha256(contenu):
+
+    return hashlib.sha256(contenu).hexdigest()
+
+
+def verifier_chemin(chemin):
+
+    if not chemin.is_absolute():
+        raise ValueError(f"Chemin non absolu : {chemin}")
+
+    if ".." in chemin.parts:
+        raise ValueError(f"Chemin interdit : {chemin}")
+
+    if chemin.resolve(strict=True) != chemin:
+        raise ValueError(f"Lien symbolique interdit : {chemin}")
+
+    if not stat.S_ISREG(chemin.stat().st_mode):
+        raise ValueError(f"Fichier non regulier : {chemin}")
+
+
+def autorise(chemin):
+
+    nom = str(chemin)
+
+    if any(
+        re.search(motif, nom, re.IGNORECASE)
+        for motif in MOTIFS_INTERDITS
+    ):
+        return False
+
+    if re.fullmatch(
+        r"/var/www/raspifrontmail/langues/(?:fr|en)/[a-z_]+\.php", nom
+    ):
+        return True
+
+    return (
+        nom in FICHIERS_AUTORISES
+        or any(
+            nom.startswith(racine)
+            for racine in RACINES_AUTORISEES
+        )
+    )
+
+
+def charger_liste():
+
+    verifier_chemin(LISTE)
+
+    fichiers = []
+
+    for ligne in LISTE.read_text(
+        encoding="utf-8"
+    ).splitlines():
+
+        ligne = ligne.strip()
+
+        if not ligne or ligne.startswith("#"):
+            continue
+
+        chemin = Path(ligne)
+
+        if not autorise(chemin):
+            raise ValueError(
+                f"Fichier non autorise : {chemin}"
+            )
+
+        if chemin in fichiers:
+            raise ValueError(
+                f"Entree en double : {chemin}"
+            )
+
+        verifier_chemin(chemin)
+
+        fichiers.append(chemin)
+
+    return fichiers
+
+
+def controler(contenu, identite, source):
+
+    # Seule cette ressource binaire deja examinee est acceptee.
+    if str(source) == "/var/www/raspifrontmail/public_html/favicon.ico":
+        if (contenu.startswith(b"\x00\x00\x01\x00") and
+                sha256(contenu) ==
+                "a60369f9b8c9fcdc2159ce649173e31d93136eecb61cd4d2f040df4d0efbc5a1"):
+            return []
+        return ["Favicon modifie : nouvel examen necessaire"]
+
+
+    alertes = []
+
+    try:
+        texte = contenu.decode("utf-8")
+    except UnicodeDecodeError:
+        return ["Fichier binaire a examiner"]
+
+    controles = dict(CONTROLES)
+
+    controles["Compte Linux local"] = (
+        r"\b" + re.escape(identite) + r"\b"
+    )
+
+    for numero, ligne in enumerate(
+        texte.splitlines(), start=1
+    ):
+
+        for libelle, motif in controles.items():
+
+            correspondances = list(re.finditer(motif, ligne, re.IGNORECASE))
+            if not correspondances:
+                continue
+
+            # Domaines reserves aux exemples, sans sous-domaines implicites.
+            if libelle == "Adresse email":
+                correspondances = [
+                    m for m in correspondances
+                    if m.group().rsplit("@", 1)[-1].lower()
+                    not in {"example.com", "example.net", "example.org"}
+                ]
+                if not correspondances:
+                    continue
+
+            # Etats de gestion, pas des valeurs de secrets. Exception
+            # limitee au script concerne et a la ligne entiere.
+            if (libelle == "Identifiant ou secret litteral"
+                    and str(source) == "/usr/local/sbin/frontmail-gestion-smtp-sortant"
+                    and re.fullmatch(
+                        r'\s*gestion_secret\s*=\s*"(?:remplacement|conservation|aucun)"\s*',
+                        ligne)):
+                continue
+
+            alertes.append(f"Ligne {numero} : {libelle}")
+
+    return alertes
+
+
+def lire_sources(fichiers):
+
+    resultats = []
+
+    for source in fichiers:
+
+        contenu = source.read_bytes()
+
+        mode = source.stat().st_mode
+
+        executable = bool(mode & stat.S_IXUSR)
+
+        resultats.append(
+            (source, contenu, executable)
+        )
+
+    return resultats
+
+
+def abandonner_privileges(utilisateur):
+
+    compte = pwd.getpwnam(utilisateur)
+
+    os.initgroups(
+        utilisateur,
+        compte.pw_gid
+    )
+
+    os.setgid(compte.pw_gid)
+    os.setuid(compte.pw_uid)
+
+
+def destination_fichier(depot, source):
+
+    destination = depot / source.relative_to("/")
+
+    if destination.resolve() != destination:
+        raise ValueError(
+            f"Destination symbolique interdite : {destination}"
+        )
+
+    return destination
+
+
+def ecrire_fichier(destination, contenu, executable):
+
+    destination.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    temporaire = None
+
+    try:
+
+        with tempfile.NamedTemporaryFile(
+            dir=destination.parent,
+            delete=False
+        ) as fichier:
+
+            temporaire = Path(fichier.name)
+
+            fichier.write(contenu)
+
+        temporaire.chmod(
+            0o755 if executable else 0o644
+        )
+
+        os.replace(
+            temporaire,
+            destination
+        )
+
+    finally:
+
+        if temporaire and temporaire.exists():
+            temporaire.unlink()
+
+
+def principal():
+
+    args = arguments()
+
+    print("=" * 65)
+    print(f"RASPIFRONTMAIL - Export GitHub {VERSION}")
+    print("=" * 65)
+
+    if os.geteuid() != 0:
+        raise PermissionError(
+            "Executer avec sudo."
+        )
+
+    utilisateur = os.environ.get("SUDO_USER")
+
+    if not utilisateur or utilisateur == "root":
+        raise PermissionError(
+            "Utiliser sudo depuis un compte non root."
+        )
+
+    fichiers = charger_liste()
+
+    sources = lire_sources(fichiers)
+
+    # Toutes les lectures privilegiees sont terminees.
+    # Les operations dans le depot sont faites sans root.
+
+    abandonner_privileges(utilisateur)
+
+    depot = args.depot.resolve(strict=True)
+
+    if not (depot / ".git").is_dir():
+        raise ValueError(
+            "Le repertoire indique n'est pas un depot Git."
+        )
+
+    if not (depot / ".gitignore").is_file():
+        raise ValueError(
+            "Fichier .gitignore absent."
+        )
+
+    nouveaux = 0
+    modifies = 0
+    identiques = 0
+    total_alertes = 0
+
+    operations = []
+
+    for source, contenu, executable in sources:
+
+        destination = destination_fichier(
+            depot, source
+        )
+
+        if args.verification:
+
+            if not destination.is_file():
+                print(f"[ABSENT] {source}")
+                total_alertes += 1
+                continue
+
+            contenu_controle = destination.read_bytes()
+
+        else:
+
+            contenu_controle = contenu
+
+        if not destination.exists():
+
+            nouveaux += 1
+            etat = "NOUVEAU"
+
+        elif sha256(
+            destination.read_bytes()
+        ) != sha256(contenu):
+
+            modifies += 1
+            etat = "MODIFIE"
+
+        elif bool(
+            destination.stat().st_mode & stat.S_IXUSR
+        ) != executable:
+
+            modifies += 1
+            etat = "MODE MODIFIE"
+
+        else:
+
+            identiques += 1
+            etat = "IDENTIQUE"
+
+        print(f"[{etat}] {source}")
+
+        alertes = controler(
+            contenu_controle,
+            utilisateur,
+            source
+        )
+
+        for alerte in alertes:
+
+            print(f"    ATTENTION : {alerte}")
+
+        total_alertes += len(alertes)
+
+        if etat != "IDENTIQUE":
+
+            operations.append(
+                (destination, contenu, executable)
+            )
+
+    print()
+    print("=" * 65)
+    print(f"Fichiers references : {len(sources)}")
+    print(f"Nouveaux            : {nouveaux}")
+    print(f"Modifies            : {modifies}")
+    print(f"Identiques          : {identiques}")
+    print(f"Alertes             : {total_alertes}")
+    print("=" * 65)
+
+    if args.export:
+
+        if total_alertes:
+
+            print("EXPORT REFUSE : controles necessaires.")
+
+            return 2
+
+        for destination, contenu, executable in operations:
+
+            ecrire_fichier(
+                destination,
+                contenu,
+                executable
+            )
+
+        print(f"Fichiers exportes : {len(operations)}")
+
+    elif args.simulation:
+
+        print("SIMULATION : aucun fichier modifie.")
+
+    else:
+
+        print("VERIFICATION : aucun fichier modifie.")
+
+    print("Aucun commit ni push effectue.")
+
+    return 2 if total_alertes else 0
+
+
+if __name__ == "__main__":
+
+    try:
+
+        sys.exit(principal())
+
+    except (OSError, ValueError) as erreur:
+
+        print(
+            f"ERREUR : {erreur}",
+            file=sys.stderr
+        )
+
+        sys.exit(1)

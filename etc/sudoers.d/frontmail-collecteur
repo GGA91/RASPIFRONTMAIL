@@ -1,0 +1,4 @@
+# Consultation de l'etat Fetchmail par le collecteur
+
+frontmail ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-etat-fetchmail ""
+

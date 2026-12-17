@@ -1,0 +1,21 @@
+# RASPIFRONTMAIL - Administration SMTP sortante
+
+# Consultation
+
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-etat-smtp-sortant ""
+
+# Gestion de la configuration
+
+Cmnd_Alias FRONTMAIL_SMTP_GESTION = \
+    /usr/local/sbin/frontmail-gestion-smtp-sortant simuler, \
+    /usr/local/sbin/frontmail-gestion-smtp-sortant modifier
+
+www-data ALL=(root) NOPASSWD: FRONTMAIL_SMTP_GESTION
+
+# Diagnostic et test d'envoi
+
+Cmnd_Alias FRONTMAIL_SMTP_TEST = \
+    /usr/local/sbin/frontmail-test-smtp-sortant diagnostiquer, \
+    /usr/local/sbin/frontmail-test-smtp-sortant envoyer
+
+www-data ALL=(root) NOPASSWD: FRONTMAIL_SMTP_TEST

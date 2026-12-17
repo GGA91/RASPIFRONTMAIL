@@ -1,0 +1,11 @@
+[Unit]
+Description=RASPIFRONTMAIL - Collecte Bayes toutes les 5 minutes
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00
+AccuracySec=1s
+Persistent=true
+Unit=frontmail-bayes.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,2194 @@
+#!/usr/bin/python3
+
+import ast
+import hashlib
+import stat
+import fcntl
+import json
+import os
+import pwd
+import re
+import subprocess
+import sys
+import tempfile
+import uuid
+import syslog
+import time
+import copy
+
+from datetime import datetime
+
+from pathlib import Path
+
+
+# --------------------------------------------------
+# Configuration
+# --------------------------------------------------
+
+CONFIGURATION = Path(
+    "/etc/frontmail/fetchmail/fetchmailrc"
+)
+
+REPERTOIRE = CONFIGURATION.parent
+
+HOME_FETCHMAIL = "/var/lib/fetchmail"
+
+LOCK = "/run/frontmail-maintenance-fetchmail.lock"
+
+CERTIFICATS = "/etc/ssl/certs/ca-certificates.crt"
+
+SMTP = "127.0.0.1/2525"
+
+DESTINATAIRES = "hash:/etc/postfix/relay_recipients"
+
+TAILLE_MAX = 16384
+
+ENVIRONNEMENT = {
+    "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+    "LC_ALL": "C"
+}
+
+SERVICE = "frontmail-fetchmail.service"
+JOURNAL = Path("/var/lib/frontmail/transactions/fetchmail/transaction.json")
+AUTORISATION = Path("/run/frontmail-fetchmail-transaction.json")
+
+SAUVEGARDES = Path(
+    "/var/backups/frontmail/fetchmail"
+)
+
+DEPENDANCES = [
+
+    "postfix.service",
+
+    "spamd.service",
+
+    "clamav-daemon.service",
+
+    "spamass-milter-fetchmail.service",
+
+    "clamav-milter-fetchmail.service"
+]
+
+SOCKETS = [
+
+    Path(
+        "/var/spool/postfix/"
+        "spamass-fetchmail/spamass.sock"
+    ),
+
+    Path(
+        "/var/spool/postfix/"
+        "clamav-fetchmail/clamav-milter.ctl"
+    )
+]
+
+
+# --------------------------------------------------
+# Exceptions controlees
+# --------------------------------------------------
+
+class ErreurGestion(Exception):
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
+
+
+# --------------------------------------------------
+# Execution des commandes systeme
+# --------------------------------------------------
+
+def executer(arguments):
+
+    return subprocess.run(
+
+        arguments,
+
+        capture_output=True,
+
+        text=True,
+
+        timeout=20,
+
+        check=False,
+
+        env=ENVIRONNEMENT
+    )
+
+
+# --------------------------------------------------
+# Lecture securisee des donnees AST
+# --------------------------------------------------
+
+def lire_ast(noeud):
+
+    if isinstance(noeud, ast.Constant):
+
+        if type(noeud.value) in (
+            str, int, float, bool, type(None)
+        ):
+
+            return noeud.value
+
+    elif isinstance(noeud, ast.Name):
+
+        if noeud.id == "TRUE":
+            return True
+
+        if noeud.id == "FALSE":
+            return False
+
+    elif isinstance(noeud, ast.List):
+
+        return [
+            lire_ast(element)
+            for element in noeud.elts
+        ]
+
+    elif isinstance(noeud, ast.Tuple):
+
+        return tuple(
+            lire_ast(element)
+            for element in noeud.elts
+        )
+
+    elif isinstance(noeud, ast.Dict):
+
+        return {
+
+            lire_ast(cle): lire_ast(valeur)
+
+            for cle, valeur in zip(
+                noeud.keys,
+                noeud.values
+            )
+        }
+
+    elif isinstance(noeud, ast.UnaryOp):
+
+        if isinstance(noeud.op, ast.USub):
+
+            valeur = lire_ast(noeud.operand)
+
+            if type(valeur) in (int, float):
+
+                return -valeur
+
+    raise ErreurGestion(
+        "Format AST non autorise.", code='moteur_ast_invalide'
+    )
+
+
+# --------------------------------------------------
+# Lecture et validation native Fetchmail
+# --------------------------------------------------
+
+def lire_configuration(fichier):
+
+    resultat = executer([
+
+        "/usr/bin/sudo",
+
+        "-n",
+
+        "-u", "fetchmail",
+
+        "/usr/bin/env",
+
+        "HOME=" + HOME_FETCHMAIL,
+
+        "/usr/bin/fetchmail",
+
+        "--fetchmailrc",
+
+        str(fichier),
+
+        "--configdump"
+    ])
+
+    if resultat.returncode != 0:
+
+        raise ErreurGestion(
+            "Configuration refusee par Fetchmail.", code='moteur_configuration_refusee'
+        )
+
+    arbre = ast.parse(resultat.stdout)
+
+    for instruction in arbre.body:
+
+        if isinstance(instruction, ast.Assign):
+
+            for cible in instruction.targets:
+
+                if (
+
+                    isinstance(cible, ast.Name)
+
+                    and cible.id == "fetchmailrc"
+
+                ):
+
+                    configuration = lire_ast(
+                        instruction.value
+                    )
+
+                    if isinstance(configuration, dict):
+
+                        return configuration
+
+    raise ErreurGestion(
+        "Configuration Fetchmail non reconnue.", code='moteur_configuration_inconnue'
+    )
+
+
+# --------------------------------------------------
+# Validation des chaines
+# --------------------------------------------------
+
+def chaine(donnees, nom, maximum):
+
+    valeur = donnees.get(nom)
+
+    if not isinstance(valeur, str):
+
+        raise ErreurGestion(
+            "Champ invalide : " + nom, code='moteur_champ_type'
+        )
+
+    if not valeur or len(valeur) > maximum:
+
+        raise ErreurGestion(
+            "Longueur invalide : " + nom, code='moteur_champ_longueur'
+        )
+
+    if any(
+        ord(caractere) < 32
+        or ord(caractere) == 127
+        for caractere in valeur
+    ):
+
+        raise ErreurGestion(
+            "Caractere interdit : " + nom, code='moteur_champ_caractere'
+        )
+
+    return valeur
+
+
+def booleen(donnees, nom, defaut):
+
+    valeur = donnees.get(nom, defaut)
+
+    if type(valeur) is not bool:
+
+        raise ErreurGestion(
+            "Valeur booleenne invalide : " + nom, code='moteur_champ_booleen'
+        )
+
+    return valeur
+
+
+# --------------------------------------------------
+# Echappement des chaines Fetchmail
+# --------------------------------------------------
+
+def citer(valeur):
+
+    return '"' + (
+
+        valeur
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+
+    ) + '"'
+
+
+# --------------------------------------------------
+# Verification du destinataire Postfix
+# --------------------------------------------------
+
+def verifier_destinataire(adresse):
+
+    resultat = executer([
+
+        "/usr/sbin/postmap",
+
+        "-q",
+
+        adresse,
+
+        DESTINATAIRES
+    ])
+
+    if (
+
+        resultat.returncode != 0
+
+        or not resultat.stdout.strip()
+
+    ):
+
+        raise ErreurGestion(
+            "Destinataire local inconnu de Postfix.", code='moteur_destinataire_inconnu'
+        )
+
+
+# --------------------------------------------------
+# Validation d'un nouveau compte
+# --------------------------------------------------
+
+def valider_compte(donnees):
+
+    serveur = chaine(
+        donnees, "serveur", 253
+    ).lower()
+
+    if not re.fullmatch(
+
+        r"(?:[a-z0-9]"
+        r"(?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+        r"[a-z0-9]"
+        r"(?:[a-z0-9-]{0,61}[a-z0-9])?",
+
+        serveur
+
+    ):
+
+        raise ErreurGestion(
+            "Nom de serveur DNS invalide.", code='moteur_dns_invalide'
+        )
+
+    protocole = chaine(
+        donnees, "protocole", 10
+    ).upper()
+
+    if protocole not in ("POP3", "IMAP"):
+
+        raise ErreurGestion(
+            "Protocole non autorise.", code='protocole_interdit'
+        )
+
+    port = donnees.get(
+
+        "port",
+
+        995 if protocole == "POP3" else 993
+    )
+
+    if (
+
+        type(port) is not int
+
+        or not 1 <= port <= 65535
+
+    ):
+
+        raise ErreurGestion(
+            "Port de connexion invalide.", code='port_invalide'
+        )
+
+    identifiant = chaine(
+        donnees, "identifiant", 320
+    )
+
+    mot_de_passe = chaine(
+        donnees, "mot_de_passe", 1024
+    )
+
+    destinataire = chaine(
+        donnees, "destinataire", 254
+    )
+
+    if not re.fullmatch(
+
+        r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+"
+        r"@[A-Za-z0-9.-]+",
+
+        destinataire
+
+    ):
+
+        raise ErreurGestion(
+            "Adresse de destination invalide.", code='adresse_invalide'
+        )
+
+    verifier_destinataire(destinataire)
+
+    return {
+
+        "serveur": serveur,
+
+        "protocole": protocole,
+
+        "port": port,
+
+        "identifiant": identifiant,
+
+        "mot_de_passe": mot_de_passe,
+
+        "destinataire": destinataire,
+
+        "actif": booleen(
+            donnees, "actif", False
+        ),
+
+        "conserver_messages": booleen(
+            donnees, "conserver_messages", True
+        )
+    }
+
+
+# --------------------------------------------------
+# Detection des comptes deja existants
+# --------------------------------------------------
+
+def verifier_doublon(configuration, compte):
+
+    for serveur in configuration.get("servers", []):
+
+        hote = (
+
+            serveur.get("via")
+
+            or serveur.get("pollname")
+
+            or ""
+
+        ).lower()
+
+        for utilisateur in serveur.get("users", []):
+
+            if (
+
+                hote == compte["serveur"]
+
+                and utilisateur.get("remote")
+                    == compte["identifiant"]
+
+            ):
+
+                raise ErreurGestion(
+                    "Ce compte distant existe deja.", code='moteur_compte_existant'
+                )
+
+
+# --------------------------------------------------
+# Generation du bloc Fetchmail
+# --------------------------------------------------
+
+def generer_bloc(compte, identifiant_interne):
+
+    directive = (
+
+        "poll" if compte["actif"] else "skip"
+    )
+
+    lignes = [
+
+        "",
+
+        "##################################################",
+
+        "# Compte gere par RASPIFRONTMAIL",
+
+        "# Identifiant : " + identifiant_interne,
+
+        "##################################################",
+
+        "",
+
+        directive + " " + identifiant_interne,
+
+        "    via " + citer(compte["serveur"]),
+
+        "    protocol " + compte["protocole"],
+
+        "    port " + str(compte["port"])
+    ]
+
+    if compte["protocole"] == "POP3":
+
+        lignes.append("    uidl")
+
+    lignes.extend([
+
+        "",
+
+        "    user " + citer(compte["identifiant"]),
+
+        "    password " + citer(compte["mot_de_passe"]),
+
+        "",
+
+        "    is " + citer(compte["destinataire"]) + " here",
+
+        "",
+
+        "    ssl",
+
+        "    sslcertck",
+
+        "    sslcertfile " + citer(CERTIFICATS),
+
+        "",
+
+        "    smtphost " + citer(SMTP),
+
+        "",
+
+        "    keep" if compte["conserver_messages"]
+            else "    no keep",
+
+        "    no fetchall",
+
+        ""
+    ])
+
+    return "\n".join(lignes)
+
+
+# --------------------------------------------------
+# Verification du compte genere
+# --------------------------------------------------
+
+def verifier_generation(
+    configuration,
+    compte,
+    identifiant_interne
+):
+
+    serveurs = [
+
+        serveur
+
+        for serveur in configuration.get("servers", [])
+
+        if serveur.get("pollname")
+            == identifiant_interne
+    ]
+
+    if len(serveurs) != 1:
+
+        raise ErreurGestion(
+            "Compte genere introuvable ou non unique.", code='moteur_generation_introuvable'
+        )
+
+    serveur = serveurs[0]
+
+    utilisateurs = serveur.get("users", [])
+
+    if len(utilisateurs) != 1:
+
+        raise ErreurGestion(
+            "Nombre d'utilisateurs inattendu.", code='moteur_utilisateurs_nombre'
+        )
+
+    utilisateur = utilisateurs[0]
+
+    controles = [
+
+        serveur.get("via")
+            == compte["serveur"],
+
+        serveur.get("protocol")
+            == compte["protocole"],
+
+        str(serveur.get("service"))
+            == str(compte["port"]),
+
+        serveur.get("active")
+            == compte["actif"],
+
+        utilisateur.get("remote")
+            == compte["identifiant"],
+
+        utilisateur.get("password")
+            == compte["mot_de_passe"],
+
+        utilisateur.get("localnames")
+            == [compte["destinataire"]],
+
+        utilisateur.get("keep")
+            == compte["conserver_messages"],
+
+        utilisateur.get("fetchall") is False,
+
+        utilisateur.get("ssl") is True,
+
+        utilisateur.get("sslcertck") is True,
+
+        utilisateur.get("sslcertfile")
+            == CERTIFICATS,
+
+        utilisateur.get("smtphunt")
+            == [SMTP]
+    ]
+
+    if compte["protocole"] == "POP3":
+
+        controles.append(
+            serveur.get("uidl") is True
+        )
+
+    if not all(controles):
+
+        raise ErreurGestion(
+            "Les parametres generes ne correspondent "
+            "pas aux parametres demandes.", code='moteur_generation_incoherente'
+        )
+
+# --------------------------------------------------
+# Journalisation
+# --------------------------------------------------
+
+def journaliser(message):
+
+    syslog.openlog(
+        "frontmail-fetchmail-comptes",
+        syslog.LOG_PID,
+        syslog.LOG_AUTH
+    )
+
+    syslog.syslog(
+        syslog.LOG_INFO,
+        message
+    )
+
+    syslog.closelog()
+
+
+# --------------------------------------------------
+# Commandes systemd
+# --------------------------------------------------
+
+def systemctl(*arguments):
+
+    return subprocess.run(
+
+        ["/usr/bin/systemctl", *arguments],
+
+        capture_output=True,
+
+        text=True,
+
+        timeout=180,
+
+        check=False,
+
+        env=ENVIRONNEMENT
+    )
+
+
+def commande_systemd(*arguments):
+
+    resultat = systemctl(*arguments)
+
+    if resultat.returncode != 0:
+
+        raise ErreurGestion(
+            "Echec de la commande systemd : "
+            + arguments[0], code='moteur_systemd_echec'
+        )
+
+
+def service_actif(service):
+
+    return systemctl(
+        "is-active",
+        "--quiet",
+        service
+    ).returncode == 0
+
+
+# --------------------------------------------------
+# Verification des protections
+# --------------------------------------------------
+
+def verifier_dependances():
+
+    for service in DEPENDANCES:
+
+        if not service_actif(service):
+
+            raise ErreurGestion(
+                "Service indisponible : " + service, code='moteur_service_indisponible'
+            )
+
+    for socket in SOCKETS:
+
+        if not socket.is_socket():
+
+            raise ErreurGestion(
+                "Socket indisponible : "
+                + str(socket), code='moteur_socket_indisponible'
+            )
+
+
+# --------------------------------------------------
+# Synchronisation d'un repertoire
+# --------------------------------------------------
+
+def synchroniser_repertoire(repertoire):
+
+    descripteur = os.open(
+
+        repertoire,
+
+        os.O_RDONLY | os.O_DIRECTORY
+    )
+
+    try:
+
+        os.fsync(descripteur)
+
+    finally:
+
+        os.close(descripteur)
+
+
+# --------------------------------------------------
+# Sauvegarde securisee
+# --------------------------------------------------
+
+def sauvegarder_configuration():
+
+    prefixe = datetime.now().strftime(
+        "%Y%m%d-%H%M%S-"
+    )
+
+    destination = Path(
+
+        tempfile.mkdtemp(
+
+            prefix=prefixe,
+
+            dir=SAUVEGARDES
+        )
+    )
+
+    os.chmod(destination, 0o700)
+
+    sauvegarde = destination / "fetchmailrc"
+
+    with sauvegarde.open("xb") as fichier:
+
+        fichier.write(
+            CONFIGURATION.read_bytes()
+        )
+
+        fichier.flush()
+
+        os.fchmod(
+            fichier.fileno(),
+            0o600
+        )
+
+        os.fsync(
+            fichier.fileno()
+        )
+
+    synchroniser_repertoire(destination)
+
+    synchroniser_repertoire(SAUVEGARDES)
+
+    journaliser(
+        "Sauvegarde creee : "
+        + str(destination)
+    )
+
+    return sauvegarde
+
+
+# --------------------------------------------------
+# Installation atomique
+# --------------------------------------------------
+
+def installer_configuration(fichier):
+
+    os.replace(
+        fichier,
+        CONFIGURATION
+    )
+
+    synchroniser_repertoire(REPERTOIRE)
+
+
+# --------------------------------------------------
+# Restauration d'une sauvegarde
+# --------------------------------------------------
+
+def restaurer_configuration(sauvegarde):
+
+    utilisateur = pwd.getpwnam("fetchmail")
+
+    groupe = pwd.getpwnam("fetchmail").pw_gid
+
+    temporaire = None
+
+    try:
+
+        with tempfile.NamedTemporaryFile(
+
+            mode="wb",
+
+            prefix=".restauration-",
+
+            dir=REPERTOIRE,
+
+            delete=False
+
+        ) as fichier:
+
+            temporaire = Path(fichier.name)
+
+            fichier.write(
+                sauvegarde.read_bytes()
+            )
+
+            fichier.flush()
+
+            os.fchown(
+
+                fichier.fileno(),
+
+                utilisateur.pw_uid,
+
+                groupe
+            )
+
+            os.fchmod(
+                fichier.fileno(),
+                0o600
+            )
+
+            os.fsync(
+                fichier.fileno()
+            )
+
+        installer_configuration(temporaire)
+
+        journaliser(
+            "Configuration originale restauree."
+        )
+
+    finally:
+
+        if temporaire is not None:
+
+            temporaire.unlink(
+                missing_ok=True
+            )
+
+
+# --------------------------------------------------
+# Verification du demarrage
+# --------------------------------------------------
+
+def verifier_demarrage():
+
+    pid_reference = None
+
+    for tentative in range(5):
+
+        time.sleep(1)
+
+        if not service_actif(SERVICE):
+
+            raise ErreurGestion(
+                "Fetchmail ne reste pas actif.", code='moteur_demarrage_echec'
+            )
+
+        resultat = systemctl(
+
+            "show",
+
+            SERVICE,
+
+            "--property=MainPID",
+
+            "--value"
+        )
+
+        if resultat.returncode != 0:
+
+            raise ErreurGestion(
+                "Impossible de verifier le PID.", code='moteur_pid_verification'
+            )
+
+        pid = int(
+            resultat.stdout.strip() or "0"
+        )
+
+        if pid <= 0:
+
+            raise ErreurGestion(
+                "Processus Fetchmail introuvable.", code='moteur_pid_absent'
+            )
+
+        if pid_reference is None:
+
+            pid_reference = pid
+
+        elif pid != pid_reference:
+
+            raise ErreurGestion(
+                "Processus Fetchmail instable.", code='moteur_pid_instable'
+            )
+
+    return pid_reference
+
+
+# --------------------------------------------------
+# Application transactionnelle
+# --------------------------------------------------
+
+def empreinte(contenu):
+    return hashlib.sha256(contenu).hexdigest()
+
+
+def ecrire_json_atomique(chemin, donnees):
+    temporaire = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                         dir=chemin.parent, prefix=".journal-",
+                                         delete=False) as fichier:
+            temporaire = Path(fichier.name)
+            os.fchmod(fichier.fileno(), 0o600)
+            json.dump(donnees, fichier, ensure_ascii=False)
+            fichier.flush()
+            os.fsync(fichier.fileno())
+        os.replace(temporaire, chemin)
+        synchroniser_repertoire(chemin.parent)
+    finally:
+        if temporaire is not None:
+            temporaire.unlink(missing_ok=True)
+
+
+def effacer_durable(chemin):
+    chemin.unlink(missing_ok=True)
+    synchroniser_repertoire(chemin.parent)
+
+
+def identite_processus(pid):
+    # Champ 22 de /proc/PID/stat : instant de creation du processus.
+    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+
+
+def lire_journal():
+    st = JOURNAL.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or stat.S_IMODE(st.st_mode) != 0o600:
+        raise ErreurGestion("Permissions du journal invalides.", code='moteur_journal_permissions')
+    if st.st_size > 16384:
+        raise ErreurGestion("Journal trop volumineux.", code='moteur_journal_taille')
+    j = json.loads(JOURNAL.read_text(encoding="utf-8"))
+    if not isinstance(j, dict) or j.get("version") != 1 or j.get("etat") != "en_cours":
+        raise ErreurGestion("Journal de transaction invalide.", code='moteur_journal_invalide')
+    for cle, motif in (("identifiant", r"[a-f0-9]{32}"),
+                       ("sha256_original", r"[a-f0-9]{64}"),
+                       ("sha256_candidat", r"[a-f0-9]{64}"),
+                       ("sauvegarde", r"[0-9]{8}-[0-9]{6}-[a-z0-9_]{8}")):
+        if not isinstance(j.get(cle), str) or not re.fullmatch(motif, j[cle]):
+            raise ErreurGestion("Champ du journal invalide : " + cle, code='moteur_journal_champ')
+    for cle in ("service_autorise", "service_initialement_actif"):
+        if type(j.get(cle)) is not bool:
+            raise ErreurGestion("Etat administratif invalide.", code='moteur_etat_admin')
+    for cle in ("nombre_actifs_avant", "nombre_actifs_apres"):
+        if type(j.get(cle)) is not int or j[cle] < 0:
+            raise ErreurGestion("Nombre de comptes invalide.", code='moteur_comptes_nombre')
+    if j["service_initialement_actif"] != (j["service_autorise"] and j["nombre_actifs_avant"] > 0):
+        raise ErreurGestion("Etat initial incoherent.", code='moteur_etat_initial')
+    return j
+
+
+def verifier_sauvegarde(j):
+    dossier = SAUVEGARDES / j["sauvegarde"]
+    fichier = dossier / "fetchmailrc"
+    for chemin, mode, test in ((dossier, 0o700, stat.S_ISDIR),
+                                (fichier, 0o600, stat.S_ISREG)):
+        st = chemin.lstat()
+        if not test(st.st_mode) or st.st_uid != 0 or stat.S_IMODE(st.st_mode) != mode:
+            raise ErreurGestion("Sauvegarde non securisee.", code='moteur_sauvegarde_securite')
+    if empreinte(fichier.read_bytes()) != j["sha256_original"]:
+        raise ErreurGestion("Empreinte de sauvegarde incorrecte.", code='moteur_sauvegarde_empreinte')
+    return fichier
+
+
+def demarrer_transaction(j, attendu):
+    verifier_dependances()
+    if systemctl("is-failed", "--quiet", SERVICE).returncode == 0:
+        commande_systemd("reset-failed", SERVICE)
+    ecrire_json_atomique(AUTORISATION, {
+        "identifiant": j["identifiant"], "pid": os.getpid(),
+        "creation": identite_processus(os.getpid()), "sha256": attendu
+    })
+    try:
+        commande_systemd("start", SERVICE)
+        return verifier_demarrage()
+    finally:
+        effacer_durable(AUTORISATION)
+
+
+def recuperer_transaction():
+    # Appel exclusivement sous le verrou commun.
+    if not JOURNAL.exists():
+        effacer_durable(AUTORISATION)
+        return {"ok": True, "recuperation": False}
+    journaliser("Transaction interrompue - restauration demandee.")
+    effacer_durable(AUTORISATION)
+    commande_systemd("stop", SERVICE)
+    j = lire_journal()
+    sauvegarde = verifier_sauvegarde(j)
+    activation = systemctl("is-enabled", SERVICE).stdout.strip()
+    attendu = "enabled" if j["service_autorise"] else "disabled"
+    if activation != attendu:
+        raise ErreurGestion("Autorisation administrative modifiee - intervention requise.", code='moteur_autorisation_intervention')
+    restaurer_configuration(sauvegarde)
+    if empreinte(CONFIGURATION.read_bytes()) != j["sha256_original"]:
+        raise ErreurGestion("Restauration non conforme.", code='moteur_restauration_non_conforme')
+    if compter_comptes_actifs(lire_configuration(CONFIGURATION)) != j["nombre_actifs_avant"]:
+        raise ErreurGestion("Nombre de comptes restaure incoherent.", code='moteur_restauration_nombre')
+    if j["service_initialement_actif"]:
+        demarrer_transaction(j, j["sha256_original"])
+    else:
+        if systemctl("is-failed", "--quiet", SERVICE).returncode == 0:
+            commande_systemd("reset-failed", SERVICE)
+        verifier_service_arrete()
+    effacer_durable(JOURNAL)
+    journaliser("Retour a la configuration initiale reussi.")
+    return {"ok": True, "recuperation": True}
+
+
+def appliquer_configuration(fichier_candidat, original, configuration_avant,
+                             configuration_apres):
+    activation = systemctl("is-enabled", SERVICE).stdout.strip()
+    etat = systemctl("is-active", SERVICE).stdout.strip()
+    avant = compter_comptes_actifs(configuration_avant)
+    apres = compter_comptes_actifs(configuration_apres)
+    autorise = activation == "enabled"
+    etait_actif = etat == "active"
+    doit_demarrer = autorise and apres > 0
+    if activation not in ("enabled", "disabled") or etat != ("active" if autorise and avant > 0 else "inactive"):
+        raise ErreurGestion("Etat du service incompatible avec une modification.", code='moteur_service_incompatible')
+    if doit_demarrer:
+        verifier_dependances()
+    if CONFIGURATION.read_bytes() != original or JOURNAL.exists():
+        raise ErreurGestion("Configuration modifiee ou transaction en attente.", code='moteur_configuration_changee')
+    sauvegarde = sauvegarder_configuration()
+    j = {"version": 1, "etat": "en_cours", "identifiant": uuid.uuid4().hex,
+         "date_creation": datetime.now().astimezone().isoformat(),
+         "sauvegarde": sauvegarde.parent.name,
+         "sha256_original": empreinte(original),
+         "sha256_candidat": empreinte(fichier_candidat.read_bytes()),
+         "service_autorise": autorise, "service_initialement_actif": etait_actif,
+         "nombre_actifs_avant": avant, "nombre_actifs_apres": apres}
+    verifier_sauvegarde(j)
+    # Le journal doit etre durable AVANT toute modification du service.
+    ecrire_json_atomique(JOURNAL, j)
+    nouveau_pid = None
+    try:
+        if etait_actif:
+            commande_systemd("stop", SERVICE)
+        installer_configuration(fichier_candidat)
+        if empreinte(CONFIGURATION.read_bytes()) != j["sha256_candidat"]:
+            raise ErreurGestion("Configuration candidate non conforme.", code='moteur_candidat_invalide')
+        if doit_demarrer:
+            nouveau_pid = demarrer_transaction(j, j["sha256_candidat"])
+        else:
+            verifier_service_arrete()
+        if systemctl("is-enabled", SERVICE).stdout.strip() != activation:
+            raise ErreurGestion("Autorisation administrative modifiee.", code='moteur_autorisation_changee')
+        effacer_durable(JOURNAL)
+    except Exception:
+        journaliser("Echec application - restauration demandee.")
+        # Si unlink a reussi mais fsync a echoue, retablir le journal avant rollback.
+        try:
+            if not JOURNAL.exists():
+                ecrire_json_atomique(JOURNAL, j)
+            recuperer_transaction()
+        except Exception:
+            journaliser("ERREUR CRITIQUE : restauration incomplete.")
+            raise ErreurGestion("Restauration incomplete. Intervention administrative necessaire.", code='moteur_restauration_incomplete') from None
+        raise ErreurGestion("Application refusee. Configuration originale conservee ou restauree.", code='moteur_application_restauree') from None
+    journaliser("Nouvelle configuration installee - transaction validee.")
+    if autorise and apres == 0:
+        journaliser("Fetchmail en attente de compte actif.")
+    return {"configuration_installee": True,
+            "service_redemarre": etait_actif and doit_demarrer,
+            "service_demarre": doit_demarrer,
+            "service_arrete": etait_actif and not doit_demarrer,
+            "autorisation_administrative": autorise,
+            "nombre_actifs_avant": avant, "nombre_actifs_apres": apres,
+            "nouveau_pid": nouveau_pid, "sauvegarde": str(sauvegarde.parent)}
+
+
+def verifier_service_arrete():
+    etat = systemctl("is-active", SERVICE).stdout.strip()
+    pid = systemctl("show", SERVICE, "--property=MainPID", "--value")
+    if etat != "inactive" or pid.returncode != 0 or pid.stdout.strip() != "0":
+        raise ErreurGestion("Fetchmail ne reste pas arrete.", code='moteur_arret_non_confirme')
+
+
+# --------------------------------------------------
+# Simulation de l'ajout d'un compte
+# --------------------------------------------------
+
+def simuler_ajout(donnees, appliquer=False):
+
+    compte = valider_compte(donnees)
+
+    original = CONFIGURATION.read_bytes()
+
+    configuration = lire_configuration(
+        CONFIGURATION
+    )
+
+    verifier_doublon(configuration, compte)
+
+    identifiant_interne = (
+
+        "frontmail-" + uuid.uuid4().hex
+    )
+
+    bloc = generer_bloc(
+
+        compte,
+
+        identifiant_interne
+    )
+
+    separateur = (
+
+        b"" if original.endswith(b"\n")
+
+        else b"\n"
+    )
+
+    nouvelle_configuration = (
+
+        original
+
+        + separateur
+
+        + bloc.encode("utf-8")
+    )
+
+    utilisateur = pwd.getpwnam("fetchmail")
+
+    fichier_temporaire = None
+
+    try:
+
+        with tempfile.NamedTemporaryFile(
+
+            mode="wb",
+
+            prefix=".validation-",
+
+            dir=REPERTOIRE,
+
+            delete=False
+
+        ) as fichier:
+
+            fichier_temporaire = Path(
+                fichier.name
+            )
+
+            fichier.write(
+                nouvelle_configuration
+            )
+
+            fichier.flush()
+
+            os.fsync(fichier.fileno())
+
+            os.fchown(
+
+                fichier.fileno(),
+
+                utilisateur.pw_uid,
+
+                CONFIGURATION.stat().st_gid
+            )
+
+            os.fchmod(
+                fichier.fileno(), 0o600
+            )
+            os.fsync(fichier.fileno())
+
+        configuration_candidate = lire_configuration(
+            fichier_temporaire
+        )
+
+        verifier_generation(
+
+            configuration_candidate,
+
+            compte,
+
+            identifiant_interne
+        )
+
+        # Les anciens blocs doivent rester identiques.
+
+        anciens = configuration.get("servers", [])
+
+        nouveaux = configuration_candidate.get(
+            "servers", []
+        )
+
+        if len(nouveaux) != len(anciens) + 1:
+
+            raise ErreurGestion(
+                "Nombre de serveurs inattendu.", code='moteur_serveurs_nombre'
+            )
+
+        if nouveaux[:-1] != anciens:
+
+            raise ErreurGestion(
+                "Modification inattendue des comptes existants.", code='moteur_comptes_changes'
+            )
+
+        # Verification supplementaire des options globales.
+
+        anciennes_options = {
+
+            cle: valeur
+
+            for cle, valeur in configuration.items()
+
+            if cle != "servers"
+        }
+
+        nouvelles_options = {
+
+            cle: valeur
+
+            for cle, valeur
+            in configuration_candidate.items()
+
+            if cle != "servers"
+        }
+
+        if anciennes_options != nouvelles_options:
+
+            raise ErreurGestion(
+                "Modification inattendue des options globales.", code='moteur_options_changees'
+            )
+
+        transaction = {
+
+            "configuration_installee": False,
+
+            "service_redemarre": False
+        }
+
+        if appliquer:
+
+            transaction = appliquer_configuration(
+
+                fichier_temporaire,
+
+                original,
+                configuration,
+                configuration_candidate
+            )
+
+            journaliser(
+                "Compte ajoute - identifiant interne="
+                + identifiant_interne
+            )
+
+        return {
+
+            "ok": True,
+
+            "simulation": not appliquer,
+
+            "message":
+
+        "Compte ajoute avec succes."
+
+            if appliquer
+
+            else "Configuration candidate valide.",
+
+            "identifiant_interne":
+                identifiant_interne,
+
+            "serveur":
+                compte["serveur"],
+
+            "protocole":
+                compte["protocole"],
+
+            "port":
+                compte["port"],
+
+            "identifiant":
+                compte["identifiant"],
+
+            "destinataire":
+                compte["destinataire"],
+
+            "actif":
+                compte["actif"],
+
+            "conserver_messages":
+                compte["conserver_messages"],
+
+            "mot_de_passe_configure":
+                True,
+
+            "comptes_existants_preserves":
+                True,
+
+            **transaction
+        }
+
+    finally:
+
+        if fichier_temporaire is not None:
+
+            fichier_temporaire.unlink(
+                missing_ok=True
+            )
+
+# --------------------------------------------------
+# Recherche d'un compte par son identifiant permanent
+# --------------------------------------------------
+
+def rechercher_compte(configuration, pollname):
+
+    correspondances = [
+
+        (index, serveur)
+
+        for index, serveur in enumerate(
+            configuration.get("servers", [])
+        )
+
+        if serveur.get("pollname") == pollname
+    ]
+
+    if len(correspondances) != 1:
+
+        raise ErreurGestion(
+            "Compte introuvable ou identifiant non unique.", code='compte_introuvable'
+        )
+
+    index, serveur = correspondances[0]
+
+    utilisateurs = serveur.get("users", [])
+
+    if len(utilisateurs) != 1:
+
+        raise ErreurGestion(
+            "Ce bloc contient plusieurs utilisateurs. "
+            "Modification individuelle non prise en charge.", code='moteur_bloc_multiple'
+        )
+
+    return index, serveur, utilisateurs[0]
+
+
+# --------------------------------------------------
+# Recherche du bloc dans le fichier original
+# --------------------------------------------------
+
+def rechercher_bloc(original, pollname):
+
+    source = original.decode("utf-8")
+
+    declarations = list(
+
+        re.finditer(
+
+            r'(?m)^[ \t]*(?:poll|skip)[ \t]+'
+            r'([A-Za-z0-9._-]+)[ \t]*(?:#[^\n]*)?\r?$',
+
+            source
+        )
+    )
+
+    correspondances = [
+
+        index
+
+        for index, declaration
+        in enumerate(declarations)
+
+        if declaration.group(1) == pollname
+    ]
+
+    if len(correspondances) != 1:
+
+        raise ErreurGestion(
+            "Structure textuelle du compte non reconnue.", code='moteur_bloc_inconnu'
+        )
+
+    index = correspondances[0]
+
+    debut = declarations[index].start()
+
+    fin = (
+
+        declarations[index + 1].start()
+
+        if index + 1 < len(declarations)
+
+        else len(source)
+    )
+
+    return source, debut, fin
+
+
+# --------------------------------------------------
+# Remplacement controle d'une directive
+# --------------------------------------------------
+
+def remplacer_directive(bloc, expression, nouvelle):
+
+    resultat, nombre = re.subn(
+
+        expression,
+
+        lambda correspondance: nouvelle,
+
+        bloc,
+
+        flags=re.MULTILINE
+    )
+
+    if nombre != 1:
+
+        raise ErreurGestion(
+            "Directive absente ou non unique. "
+            "Modification refusee.", code='moteur_directive_invalide'
+        )
+
+    return resultat
+
+
+# --------------------------------------------------
+# Verification du nombre de comptes actifs
+# --------------------------------------------------
+
+def compter_comptes_actifs(configuration):
+    return sum(
+        1 for serveur in configuration.get("servers", [])
+        if serveur.get("active") is True
+    )
+
+
+# --------------------------------------------------
+# Modification des parametres d'un compte
+# --------------------------------------------------
+
+def modifier_bloc(
+    bloc,
+    serveur,
+    utilisateur,
+    donnees
+):
+
+    champs_autorises = {
+
+        "pollname",
+
+        "port",
+
+        "destinataire",
+
+        "mot_de_passe",
+
+        "conserver_messages"
+    }
+
+    if set(donnees) - champs_autorises:
+
+        raise ErreurGestion(
+            "Parametre de modification non autorise.", code='moteur_parametre_interdit'
+        )
+
+
+    # ----------------------------------------------
+    # Modification du port
+    # ----------------------------------------------
+
+    if "port" in donnees:
+
+        port = donnees["port"]
+
+        if (
+
+            type(port) is not int
+
+            or not 1 <= port <= 65535
+
+        ):
+
+            raise ErreurGestion(
+                "Port de connexion invalide.", code='port_invalide'
+            )
+
+        if str(port) != str(serveur.get("service")):
+
+            if serveur.get("active") is True:
+
+                raise ErreurGestion(
+                    "Desactive le compte avant "
+                    "de modifier son port.", code='desactiver_port'
+                )
+
+            bloc = remplacer_directive(
+
+                bloc,
+
+                r"^[ \t]+port[ \t]+\d+[ \t]*$",
+
+                "    port " + str(port)
+            )
+
+            serveur["service"] = str(port)
+
+
+    # ----------------------------------------------
+    # Modification du destinataire
+    # ----------------------------------------------
+
+    if "destinataire" in donnees:
+
+        destinataire = chaine(
+
+            donnees,
+
+            "destinataire",
+
+            254
+        )
+
+        if not re.fullmatch(
+
+            r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+"
+            r"@[A-Za-z0-9.-]+",
+
+            destinataire
+        ):
+
+            raise ErreurGestion(
+                "Adresse de destination invalide.", code='adresse_invalide'
+            )
+
+        verifier_destinataire(destinataire)
+
+        bloc = remplacer_directive(
+
+            bloc,
+
+            r'^[ \t]+is[ \t]+'
+            r'"(?:\\.|[^"\\])*"'
+            r'[ \t]+here[ \t]*$',
+
+            "    is "
+            + citer(destinataire)
+            + " here"
+        )
+
+        utilisateur["localnames"] = [
+            destinataire
+        ]
+
+
+    # ----------------------------------------------
+    # Modification du mot de passe
+    # ----------------------------------------------
+
+    if "mot_de_passe" in donnees:
+
+        mot_de_passe = donnees["mot_de_passe"]
+
+        if not isinstance(mot_de_passe, str):
+
+            raise ErreurGestion(
+                "Mot de passe invalide.", code='mdp_invalide'
+            )
+
+        # Une chaine vide conserve le mot de passe.
+
+        if mot_de_passe != "":
+
+            mot_de_passe = chaine(
+
+                donnees,
+
+                "mot_de_passe",
+
+                1024
+            )
+
+            bloc = remplacer_directive(
+
+                bloc,
+
+                r'^[ \t]+password[ \t]+'
+                r'"(?:\\.|[^"\\])*"[ \t]*$',
+
+                "    password "
+                + citer(mot_de_passe)
+            )
+
+            utilisateur["password"] = mot_de_passe
+
+
+    # ----------------------------------------------
+    # Conservation des messages
+    # ----------------------------------------------
+
+    if "conserver_messages" in donnees:
+
+        conserver = booleen(
+
+            donnees,
+
+            "conserver_messages",
+
+            True
+        )
+
+        bloc = remplacer_directive(
+
+            bloc,
+
+            r"^[ \t]+(?:no[ \t]+)?keep[ \t]*$",
+
+            "    keep"
+
+            if conserver
+
+            else "    no keep"
+        )
+
+        utilisateur["keep"] = conserver
+
+    return bloc
+
+
+# --------------------------------------------------
+# Verification des protections avant activation
+# --------------------------------------------------
+
+def verifier_activation(serveur, utilisateur):
+
+    controles = [
+
+        serveur.get("protocol") in ("POP3", "IMAP"),
+
+        bool(utilisateur.get("password")),
+
+        utilisateur.get("ssl") is True,
+
+        utilisateur.get("sslcertck") is True,
+
+        utilisateur.get("sslcertfile") == CERTIFICATS,
+
+        utilisateur.get("fetchall") is False,
+
+        utilisateur.get("smtphunt") == [SMTP]
+    ]
+
+    if serveur.get("protocol") == "POP3":
+
+        controles.append(
+            serveur.get("uidl") is True
+        )
+
+    if not all(controles):
+
+        raise ErreurGestion(
+            "Les protections du compte sont insuffisantes.", code='moteur_protections_insuffisantes'
+        )
+
+    destinataires = utilisateur.get("localnames", [])
+
+    if not destinataires:
+
+        raise ErreurGestion(
+            "Aucun destinataire local configure.", code='moteur_destinataire_absent'
+        )
+
+    for destinataire in destinataires:
+
+        if not isinstance(destinataire, str):
+
+            raise ErreurGestion(
+                "Format de destinataire non pris en charge.", code='destination_non_prise'
+            )
+
+        verifier_destinataire(destinataire)
+
+
+# --------------------------------------------------
+# Gestion d'un compte existant
+# --------------------------------------------------
+
+def gerer_compte(donnees, action):
+
+    pollname = chaine(
+
+        donnees,
+
+        "pollname",
+
+        253
+    )
+
+    simulation = action.startswith("simuler-")
+
+    # Normaliser les actions simulees et reelles.
+    operation = {
+        "simuler-modification": "modifier",
+        "simuler-suppression": "supprimer",
+        "simuler-activation": "activer",
+        "simuler-desactivation": "desactiver"
+    }.get(action, action)
+
+    if operation != "modifier":
+
+        if set(donnees) != {"pollname"}:
+
+            raise ErreurGestion(
+                "Parametres supplementaires interdits.", code='moteur_parametres_supplementaires'
+            )
+
+    original = CONFIGURATION.read_bytes()
+
+    configuration = lire_configuration(
+        CONFIGURATION
+    )
+
+    attendue = copy.deepcopy(configuration)
+
+    index, serveur, utilisateur = rechercher_compte(
+
+        attendue,
+
+        pollname
+    )
+
+    source, debut, fin = rechercher_bloc(
+
+        original,
+
+        pollname
+    )
+
+    bloc = source[debut:fin]
+
+
+    # ----------------------------------------------
+    # Selection de l'operation
+    # ----------------------------------------------
+
+    if operation == "modifier":
+
+        bloc = modifier_bloc(
+
+            bloc,
+
+            serveur,
+
+            utilisateur,
+
+            donnees
+        )
+
+    elif operation == "activer":
+
+        verifier_activation(
+
+            serveur,
+
+            utilisateur
+        )
+
+        bloc = remplacer_directive(
+
+            bloc,
+
+            r"^[ \t]*(?:poll|skip)[ \t]+"
+            + re.escape(pollname)
+            + r"[ \t]*$",
+
+            "poll " + pollname
+        )
+
+        serveur["active"] = True
+
+    elif operation == "desactiver":
+
+        bloc = remplacer_directive(
+
+            bloc,
+
+            r"^[ \t]*(?:poll|skip)[ \t]+"
+            + re.escape(pollname)
+            + r"[ \t]*$",
+
+            "skip " + pollname
+        )
+
+        serveur["active"] = False
+
+    elif operation == "supprimer":
+
+        if serveur.get("active") is True:
+
+            raise ErreurGestion(
+                "Desactive le compte avant de le supprimer.", code='desactiver_avant_supprimer'
+            )
+
+        # Conserver les lignes de commentaire.
+        # Ne jamais reecrire les autres comptes.
+
+        bloc = "".join(
+
+            ligne
+
+            for ligne in bloc.splitlines(
+                keepends=True
+            )
+
+            if (
+
+                not ligne.strip()
+
+                or ligne.lstrip().startswith("#")
+
+            )
+        )
+
+        del attendue["servers"][index]
+
+    else:
+
+        raise ErreurGestion(
+            "Operation inconnue.", code='action_interdite'
+        )
+
+
+    # ----------------------------------------------
+    # Reconstruction du fichier candidat
+    # ----------------------------------------------
+
+    candidat = (
+
+        source[:debut]
+
+        + bloc
+
+        + source[fin:]
+
+    ).encode("utf-8")
+
+    if candidat == original:
+
+        return {
+
+            "ok": True,
+
+            "simulation": simulation,
+
+            "message": "Aucune modification necessaire.",
+
+            "pollname": pollname,
+
+            "configuration_installee": False,
+
+            "service_redemarre": False
+        }
+
+
+    # ----------------------------------------------
+    # Creation du fichier temporaire
+    # ----------------------------------------------
+
+    utilisateur_systeme = pwd.getpwnam(
+        "fetchmail"
+    )
+
+    temporaire = None
+
+    try:
+
+        with tempfile.NamedTemporaryFile(
+
+            mode="wb",
+
+            prefix=".validation-",
+
+            dir=REPERTOIRE,
+
+            delete=False
+
+        ) as fichier:
+
+            temporaire = Path(fichier.name)
+
+            fichier.write(candidat)
+
+            fichier.flush()
+
+            os.fchown(
+
+                fichier.fileno(),
+
+                utilisateur_systeme.pw_uid,
+
+                CONFIGURATION.stat().st_gid
+            )
+
+            os.fchmod(
+
+                fichier.fileno(),
+
+                0o600
+            )
+
+            os.fsync(fichier.fileno())
+
+
+        # ------------------------------------------
+        # Validation native et comparaison integrale
+        # ------------------------------------------
+
+        obtenue = lire_configuration(
+            temporaire
+        )
+
+        if obtenue != attendue:
+
+            raise ErreurGestion(
+                "La configuration obtenue ne correspond "
+                "pas exactement aux modifications demandees.", code='moteur_configuration_divergente'
+            )
+
+
+        # ------------------------------------------
+        # Application ou simulation
+        # ------------------------------------------
+
+        transaction = {
+
+            "configuration_installee": False,
+
+            "service_redemarre": False
+        }
+
+        if not simulation:
+
+            transaction = appliquer_configuration(
+
+                temporaire,
+
+                original,
+                configuration,
+                obtenue
+            )
+
+            journaliser(
+
+                "Gestion compte - action="
+
+                + operation
+
+                + " - pollname="
+
+                + pollname
+            )
+
+        return {
+
+            "ok": True,
+
+            "simulation": simulation,
+
+            "action": operation,
+
+            "pollname": pollname,
+
+            "message":
+
+                "Configuration candidate valide."
+
+                if simulation
+
+                else "Operation appliquee avec succes.",
+
+            "autres_comptes_preserves": True,
+
+            **transaction
+        }
+
+    finally:
+
+        if temporaire is not None:
+
+            temporaire.unlink(
+                missing_ok=True
+            )
+
+# --------------------------------------------------
+# Programme principal
+# --------------------------------------------------
+
+def principal():
+
+    if os.geteuid() != 0:
+
+        raise ErreurGestion(
+            "Execution privilegiee requise.", code='moteur_privileges'
+        )
+
+    actions_autorisees = {
+
+        "recuperer",
+        "simuler-ajout",
+
+        "ajouter",
+
+        "simuler-modification",
+
+        "modifier",
+
+        "activer",
+        "simuler-activation",
+        "simuler-desactivation",
+
+        "desactiver",
+
+        "simuler-suppression",
+
+        "supprimer"
+    }
+
+    if (
+
+        len(sys.argv) != 2
+
+        or sys.argv[1] not in actions_autorisees
+
+    ):
+
+        raise ErreurGestion(
+            "Action non autorisee.", code='action_interdite'
+        )
+
+    action = sys.argv[1]
+
+    os.umask(0o077)
+
+    entree = b"{}" if action == "recuperer" else sys.stdin.buffer.read(TAILLE_MAX + 1)
+
+    if len(entree) > TAILLE_MAX:
+
+        raise ErreurGestion(
+            "Demande trop volumineuse.", code='json_taille'
+        )
+
+    try:
+        donnees = json.loads(entree)
+    except (ValueError, UnicodeError):
+        raise ErreurGestion("Demande JSON invalide.", code="json_invalide") from None
+
+    if not isinstance(donnees, dict):
+
+        raise ErreurGestion(
+            "Demande JSON invalide.", code='json_invalide'
+        )
+
+    with open(
+        LOCK,
+        "a",
+        encoding="utf-8"
+    ) as verrou:
+
+        try:
+
+            fcntl.flock(
+
+                verrou,
+
+                fcntl.LOCK_EX | fcntl.LOCK_NB
+            )
+
+        except BlockingIOError:
+
+            raise ErreurGestion(
+                "Une maintenance est deja en cours.", code='moteur_maintenance_cours'
+            )
+
+        if action == "recuperer":
+            return recuperer_transaction()
+        if JOURNAL.exists():
+            raise ErreurGestion("Transaction interrompue - recuperation requise.", code='moteur_recuperation_requise')
+
+        if action in (
+            "simuler-ajout",
+            "ajouter"
+        ):
+
+            return simuler_ajout(
+
+                donnees,
+
+                appliquer=(action == "ajouter")
+            )
+
+        return gerer_compte(
+
+            donnees,
+
+            action
+        )
+
+
+if __name__ == "__main__":
+
+    try:
+
+        print(json.dumps(
+
+            principal(),
+
+            ensure_ascii=False,
+
+            indent=4
+        ))
+
+    except ErreurGestion as erreur:
+
+        print(json.dumps({
+
+            "ok": False,
+
+            "erreur": str(erreur),
+            "code_erreur": erreur.code
+
+        }, ensure_ascii=False))
+
+        raise SystemExit(1)
+
+    except Exception:
+
+        # Ne jamais afficher une exception brute.
+        # Elle pourrait contenir un mot de passe.
+
+        print(json.dumps({
+
+            "ok": False,
+
+            "erreur":
+                "Erreur interne du gestionnaire Fetchmail.",
+            "code_erreur": "moteur_interne"
+
+        }, ensure_ascii=False))
+
+        raise SystemExit(1)

@@ -1,0 +1,329 @@
+#!/usr/bin/python3
+
+import json
+import os
+import re
+import stat
+import subprocess
+
+from datetime import datetime
+
+
+# --------------------------------------------------
+# Configuration
+# --------------------------------------------------
+
+FETCHMAIL = "frontmail-fetchmail.service"
+
+WATCHDOG = "frontmail-fetchmail-watchdog.service"
+
+TIMER = "frontmail-fetchmail-watchdog.timer"
+
+SERVICES = [
+    "postfix.service",
+    "spamd.service",
+    "clamav-daemon.service",
+    "spamass-milter-fetchmail.service",
+    "clamav-milter-fetchmail.service"
+]
+
+SOCKETS = {
+    "antispam":
+        "/var/spool/postfix/spamass-fetchmail/spamass.sock",
+
+    "antivirus":
+        "/var/spool/postfix/clamav-fetchmail/clamav-milter.ctl"
+}
+
+
+# --------------------------------------------------
+# Execution des commandes systemd
+# --------------------------------------------------
+
+def systemctl(*arguments):
+
+    resultat = subprocess.run(
+        ["/usr/bin/systemctl", *arguments],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "LC_ALL": "C"
+        }
+    )
+
+    return resultat.stdout.strip()
+
+
+# --------------------------------------------------
+# Recuperation des proprietes systemd
+# --------------------------------------------------
+
+def proprietes(service, noms):
+
+    arguments = ["show", service]
+
+    for nom in noms:
+        arguments.append("--property=" + nom)
+
+    sortie = systemctl(*arguments)
+
+    valeurs = {}
+
+    for ligne in sortie.splitlines():
+
+        if "=" in ligne:
+
+            cle, valeur = ligne.split("=", 1)
+
+            valeurs[cle] = valeur
+
+    return valeurs
+
+
+# --------------------------------------------------
+# Etat d'un service
+# --------------------------------------------------
+
+def etat_service(service):
+
+    valeurs = proprietes(
+        service,
+        [
+            "LoadState",
+            "ActiveState",
+            "SubState",
+            "UnitFileState",
+            "MainPID",
+            "Result",
+            "ActiveEnterTimestamp"
+        ]
+    )
+
+    return {
+        "charge": valeurs.get("LoadState", "unknown"),
+
+        "etat": valeurs.get("ActiveState", "unknown"),
+
+        "sous_etat": valeurs.get("SubState", "unknown"),
+
+        "activation": valeurs.get("UnitFileState", "unknown"),
+
+        "pid": int(valeurs.get("MainPID", "0") or "0"),
+
+        "resultat": valeurs.get("Result", "unknown"),
+
+        "demarrage": valeurs.get(
+            "ActiveEnterTimestamp", ""
+        )
+    }
+
+
+# --------------------------------------------------
+# Verification des sockets
+# --------------------------------------------------
+
+def verifier_socket(chemin):
+
+    try:
+
+        return stat.S_ISSOCK(
+            os.stat(chemin).st_mode
+        )
+
+    except OSError:
+
+        return False
+
+
+# --------------------------------------------------
+# Intervalle de releve Fetchmail
+# --------------------------------------------------
+
+def intervalle_fetchmail():
+
+    valeurs = proprietes(
+        FETCHMAIL,
+        ["ExecStart"]
+    )
+
+    commande = valeurs.get("ExecStart", "")
+
+    recherche = re.search(
+        r"--daemon(?:=|\s+)(\d+)",
+        commande
+    )
+
+    if recherche:
+
+        return int(recherche.group(1))
+
+    return None
+
+# --------------------------------------------------
+# Nombre de comptes Fetchmail
+# --------------------------------------------------
+
+def compter_comptes():
+
+    try:
+
+        resultat = subprocess.run(
+            [
+                "/usr/local/sbin/"
+                "frontmail-liste-comptes-fetchmail"
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False
+        )
+
+        if resultat.returncode != 0:
+            return None, None
+
+        donnees = json.loads(resultat.stdout)
+
+        total = donnees.get("nombre_comptes")
+        actifs = donnees.get("nombre_actifs")
+
+        if (
+            type(total) is not int
+            or type(actifs) is not int
+            or not 0 <= actifs <= total
+        ):
+            return None, None
+
+        return total, actifs
+
+    except Exception:
+
+        return None, None
+
+# --------------------------------------------------
+# Collecte des informations
+# --------------------------------------------------
+
+def collecter():
+
+    fetchmail = etat_service(FETCHMAIL)
+
+    dependances = {
+        service: etat_service(service)
+        for service in SERVICES
+    }
+
+    sockets = {
+        nom: verifier_socket(chemin)
+        for nom, chemin in SOCKETS.items()
+    }
+
+    watchdog = etat_service(WATCHDOG)
+
+    timer = etat_service(TIMER)
+
+    informations_timer = proprietes(
+        TIMER,
+        [
+            "NextElapseUSecRealtime",
+            "NextElapseUSecMonotonic",
+            "LastTriggerUSec"
+        ]
+    )
+
+    dependances_ok = all(
+        service["etat"] == "active"
+        for service in dependances.values()
+    )
+
+    sockets_ok = all(sockets.values())
+
+    nombre_comptes, nombre_actifs = compter_comptes()
+
+    attente_compte_actif = (
+        nombre_actifs == 0
+        and fetchmail["activation"] == "enabled"
+        and fetchmail["etat"] == "inactive"
+        and fetchmail["pid"] == 0
+        and fetchmail["resultat"] in ("success", "exec-condition")
+        and dependances_ok
+        and sockets_ok
+        and timer["etat"] == "active"
+    )
+
+    return {
+
+        "date_collecte":
+            datetime.now().astimezone().isoformat(),
+
+        "fetchmail": fetchmail,
+
+        "intervalle": intervalle_fetchmail(),
+
+        "dependances": dependances,
+
+        "sockets": sockets,
+
+        "watchdog": watchdog,
+
+        "timer": timer,
+
+        "informations_timer": informations_timer,
+
+        "dependances_ok": dependances_ok,
+
+        "sockets_ok": sockets_ok,
+
+        "nombre_comptes": nombre_comptes,
+
+        "nombre_actifs": nombre_actifs,
+
+        "attente_compte_actif": attente_compte_actif,
+
+        "operationnel": (
+            fetchmail["etat"] == "active"
+            and dependances_ok
+            and sockets_ok
+        ),
+
+        "surveillance_active": (
+            timer["etat"] == "active"
+        ),
+
+        "arret_administratif": (
+            fetchmail["activation"] == "disabled"
+            and fetchmail["etat"] == "inactive"
+        )
+    }
+
+
+# --------------------------------------------------
+# Programme principal
+# --------------------------------------------------
+
+if __name__ == "__main__":
+
+    try:
+
+        print(
+            json.dumps(
+                collecter(),
+                ensure_ascii=False,
+                indent=4
+            )
+        )
+
+    except Exception as erreur:
+
+        print(
+            json.dumps(
+                {
+                    "erreur": str(erreur)
+                },
+                ensure_ascii=False
+            )
+        )
+
+        raise SystemExit(1)

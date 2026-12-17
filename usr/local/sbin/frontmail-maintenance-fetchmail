@@ -1,0 +1,374 @@
+#!/bin/bash
+
+set -euo pipefail
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+
+SERVICE="frontmail-fetchmail.service"
+WATCHDOG="frontmail-fetchmail-watchdog.service"
+
+TAG="frontmail-fetchmail-admin"
+
+LOCK="/run/frontmail-maintenance-fetchmail.lock"
+JOURNAL="/var/lib/frontmail/transactions/fetchmail/transaction.json"
+
+VERIFICATEUR="/usr/local/sbin/frontmail-fetchmail-verifier-comptes"
+
+# --------------------------------------------------
+# Verification des arguments
+# --------------------------------------------------
+
+message()
+{
+    printf '%s\n' "$2"
+    printf 'FRONTMAIL_MESSAGE=%s\n' "$1"
+}
+
+
+if [ "$#" -ne 1 ]; then
+
+    message maint_arguments "Nombre d'arguments invalide."
+    exit 1
+
+fi
+
+ACTION="$1"
+
+case "$ACTION" in
+
+    demarrer|arreter|redemarrer|relever|watchdog)
+        ;;
+
+    *)
+        message maint_action "Action non autorisee."
+        exit 1
+        ;;
+
+esac
+
+# --------------------------------------------------
+# Journalisation
+# --------------------------------------------------
+
+journaliser()
+{
+    logger -t "$TAG" -- "$1"
+}
+
+erreur()
+{
+    message "$2${3:+|$3}" "ERREUR : $1"
+
+    journaliser "Echec - action=$ACTION - $1"
+
+    exit 1
+}
+
+# --------------------------------------------------
+# Verrouillage des operations
+# --------------------------------------------------
+
+umask 077
+
+# Le watchdog gere lui-meme son verrou.
+
+if [ "$ACTION" != "watchdog" ]; then
+
+    exec 9>"$LOCK"
+
+    if ! flock -n 9; then
+
+        erreur "Une operation de maintenance est deja en cours." maint_err_occupee
+
+    fi
+
+    # Ne pas modifier l'etat administratif pendant une recuperation.
+    if [ -e "$JOURNAL" ] || [ -L "$JOURNAL" ]; then
+        erreur "Transaction non finalisee. Executer le watchdog ou demander une intervention administrative." maint_err_transaction
+    fi
+
+fi
+
+trap 'journaliser "Erreur inattendue - action=$ACTION - ligne=$LINENO"' ERR
+
+# --------------------------------------------------
+# Verification des comptes actifs
+# --------------------------------------------------
+
+verifier_comptes()
+{
+    local code_retour=0
+
+    sudo -n -u fetchmail "$VERIFICATEUR" \
+        || code_retour=$?
+
+    case "$code_retour" in
+
+        0)
+            return 0
+            ;;
+
+        2)
+            return 1
+            ;;
+
+        *)
+            erreur "Impossible de verifier les comptes Fetchmail." maint_err_verification
+            ;;
+
+    esac
+}
+
+# --------------------------------------------------
+# Verification des dependances
+# --------------------------------------------------
+
+verifier_dependances()
+{
+    message maint_verif_services "Verification des services indispensables..."
+
+    for dependency in \
+        postfix.service \
+        spamd.service \
+        clamav-daemon.service \
+        spamass-milter-fetchmail.service \
+        clamav-milter-fetchmail.service
+    do
+
+        if ! systemctl is-active --quiet "$dependency"; then
+
+            erreur "Service indisponible : $dependency" maint_err_service "$dependency"
+
+        fi
+
+        echo "OK : $dependency"
+
+    done
+
+    echo
+    message maint_verif_sockets "Verification des sockets..."
+
+    for socket in \
+        /var/spool/postfix/spamass-fetchmail/spamass.sock \
+        /var/spool/postfix/clamav-fetchmail/clamav-milter.ctl
+    do
+
+        if [ ! -S "$socket" ]; then
+
+            erreur "Socket indisponible : $socket" maint_err_socket "$socket"
+
+        fi
+
+        echo "OK : $socket"
+
+    done
+
+    echo
+    message maint_dependances_ok "Toutes les dependances sont disponibles."
+}
+
+# --------------------------------------------------
+# Verification de Fetchmail
+# --------------------------------------------------
+
+verifier_fetchmail()
+{
+    if ! systemctl is-active --quiet "$SERVICE"; then
+
+        erreur "Le service Fetchmail n'est pas actif." maint_err_inactif
+
+    fi
+}
+
+# --------------------------------------------------
+# Reinitialisation d'un service en echec
+# --------------------------------------------------
+
+reinitialiser_echec()
+{
+    if systemctl is-failed --quiet "$SERVICE"; then
+
+        systemctl reset-failed "$SERVICE"
+
+    fi
+}
+
+# --------------------------------------------------
+# Affichage de l'etat final
+# --------------------------------------------------
+
+afficher_etat()
+{
+    echo
+    message maint_etat "Etat actuel de Fetchmail :"
+
+    systemctl show "$SERVICE" \
+        --property=ActiveState \
+        --property=SubState \
+        --property=UnitFileState \
+        --property=MainPID \
+        --property=Result
+}
+
+# --------------------------------------------------
+# Execution des actions
+# --------------------------------------------------
+
+journaliser "Demande de maintenance - action=$ACTION"
+
+case "$ACTION" in
+
+    demarrer)
+
+        message maint_autorisation "Autorisation administrative de Fetchmail..."
+        echo
+
+        if verifier_comptes; then
+
+            verifier_dependances
+
+            reinitialiser_echec
+
+            systemctl enable --now "$SERVICE"
+
+            verifier_fetchmail
+
+            echo
+            message maint_demarre "Fetchmail demarre et active."
+
+        else
+
+            systemctl stop "$SERVICE"
+
+            reinitialiser_echec
+
+            systemctl enable "$SERVICE"
+
+            echo
+            message maint_autorise "Fetchmail autorise administrativement."
+            message maint_aucun_compte "Aucun compte actif."
+            message maint_attente "Service en attente."
+
+            journaliser \
+                "Fetchmail autorise - Attente de compte actif"
+
+        fi
+
+        ;;
+
+    arreter)
+
+        message maint_arret "Arret administratif de Fetchmail..."
+
+        systemctl disable --now "$SERVICE"
+
+        if systemctl is-active --quiet "$SERVICE"; then
+
+            erreur "Fetchmail est toujours actif." maint_err_toujours_actif
+
+        fi
+
+        if systemctl is-enabled --quiet "$SERVICE"; then
+
+            erreur "Fetchmail est toujours active au demarrage." maint_err_toujours_active
+
+        fi
+
+        echo
+        message maint_arrete "Fetchmail arrete et desactive."
+
+        message maint_respect_arret "Le watchdog respectera cet arret administratif."
+
+        ;;
+
+    redemarrer)
+
+        message maint_redemarrage "Redemarrage controle de Fetchmail..."
+        echo
+
+        if ! verifier_comptes; then
+
+            erreur "Aucun compte actif. Redemarrage inutile." maint_err_restart_sans_compte
+
+        fi
+
+        verifier_fetchmail
+
+        verifier_dependances
+
+        reinitialiser_echec
+
+        systemctl restart "$SERVICE"
+
+        verifier_fetchmail
+
+        echo
+        message maint_redemarre "Fetchmail redemarre avec succes."
+
+        ;;
+
+    relever)
+
+        message maint_releve "Demande de releve immediate..."
+        echo
+
+        if ! verifier_comptes; then
+
+            erreur "Aucun compte actif. Releve impossible." maint_err_poll_sans_compte
+
+        fi
+
+        verifier_fetchmail
+
+        verifier_dependances
+
+        systemctl kill \
+            --kill-whom=main \
+            --signal=SIGUSR1 \
+            "$SERVICE"
+
+        echo
+        message maint_signal "Signal SIGUSR1 transmis a Fetchmail."
+
+        message maint_releve_transmise "La demande de releve a ete transmise."
+
+        message maint_journaux_releve "Consulter les journaux pour verifier son resultat."
+
+        ;;
+
+    watchdog)
+
+        message maint_watchdog "Execution du watchdog..."
+
+        systemctl start "$WATCHDOG"
+
+        echo
+        message maint_watchdog_ok "Demande de surveillance traitee."
+
+        message maint_journaux_watchdog "Consulter les journaux pour connaitre le resultat du controle."
+
+        echo
+        message maint_watchdog_resultat "Resultat du watchdog :"
+
+        systemctl show "$WATCHDOG" \
+            --property=ActiveState \
+            --property=SubState \
+            --property=Result
+
+        ;;
+
+esac
+
+# --------------------------------------------------
+# Fin de l'operation
+# --------------------------------------------------
+
+afficher_etat
+
+journaliser "Maintenance terminee - action=$ACTION"
+
+echo
+message maint_termine "Operation terminee avec succes."
+
+exit 0

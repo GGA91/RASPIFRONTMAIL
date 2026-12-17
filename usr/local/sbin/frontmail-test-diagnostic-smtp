@@ -1,0 +1,805 @@
+#!/usr/bin/python3 -I
+"""
+RASPIFRONTMAIL
+Banc de qualification du diagnostic SMTP.
+
+Version : 1.0
+
+Aucun privilege root necessaire.
+Aucune modification de Postfix.
+Aucun envoi de message.
+"""
+
+import sys
+import json
+import time
+import socket
+import threading
+import subprocess
+
+from datetime import datetime
+
+VERSION = "1.0"
+
+DIAGNOSTIC = "/usr/local/sbin/frontmail-diagnostic-smtp"
+
+ADRESSE = "127.0.0.1"
+PORT = 2526
+
+DELAI_PROCESSUS = 25
+
+BANNIERE = b"220 qualification.frontmail.invalid ESMTP\r\n"
+
+REPONSE_EHLO = (
+    b"250-qualification.frontmail.invalid\r\n"
+    b"250-SIZE 104857600\r\n"
+    b"250-PIPELINING\r\n"
+    b"250 8BITMIME\r\n"
+)
+
+REPONSE_EHLO_TLS = (
+    b"250-qualification.frontmail.invalid\r\n"
+    b"250-SIZE 104857600\r\n"
+    b"250 STARTTLS\r\n"
+)
+
+
+def date_collecte():
+
+    return datetime.now().astimezone().isoformat()
+
+
+def envoyer(connexion, donnees):
+
+    connexion.sendall(donnees)
+
+
+def lire_commande(connexion):
+
+    tampon = bytearray()
+
+    while len(tampon) < 2048:
+
+        caractere = connexion.recv(1)
+
+        if not caractere:
+
+            return None
+
+        tampon.extend(caractere)
+
+        if tampon.endswith(b"\r\n"):
+
+            return bytes(tampon).strip()
+
+    raise RuntimeError("Commande SMTP trop longue.")
+
+
+def attendre_commande(connexion, commande):
+
+    recue = lire_commande(connexion)
+
+    if recue is None:
+
+        raise RuntimeError(
+            "Connexion fermee avant la commande attendue."
+        )
+
+    if recue.split(b" ", 1)[0].upper() != commande:
+
+        raise RuntimeError(
+            f"Commande inattendue : {recue!r}"
+        )
+
+
+class ServeurQualification:
+
+    def __init__(self, scenario):
+
+        self.scenario = scenario
+        self.arret = threading.Event()
+        self.pret = threading.Event()
+        self.erreur = None
+        self.connexion = None
+        self.thread = None
+
+        self.socket = socket.socket(
+            socket.AF_INET,
+            socket.SOCK_STREAM
+        )
+
+        self.socket.setsockopt(
+            socket.SOL_SOCKET,
+            socket.SO_REUSEADDR,
+            1
+        )
+
+        try:
+
+            self.socket.bind((ADRESSE, PORT))
+
+        except Exception:
+
+            self.socket.close()
+
+            raise
+
+        self.socket.listen(1)
+        self.socket.settimeout(0.25)
+
+    def demarrer(self):
+
+        self.thread = threading.Thread(
+            target=self.executer,
+            daemon=True
+        )
+
+        self.thread.start()
+
+        if not self.pret.wait(2):
+
+            raise RuntimeError(
+                "Serveur de qualification non disponible."
+            )
+
+    def executer(self):
+
+        self.pret.set()
+
+        try:
+
+            while not self.arret.is_set():
+
+                try:
+
+                    connexion, _ = self.socket.accept()
+
+                    break
+
+                except socket.timeout:
+
+                    continue
+
+            else:
+
+                return
+
+            self.connexion = connexion
+
+            with connexion:
+
+                connexion.settimeout(6)
+
+                self.scenario(
+                    connexion,
+                    self.arret
+                )
+
+        except OSError as erreur:
+
+            if not self.arret.is_set():
+
+                self.erreur = str(erreur)
+
+        except Exception as erreur:
+
+            if not self.arret.is_set():
+
+                self.erreur = str(erreur)
+
+    def fermer(self):
+
+        self.arret.set()
+
+        if self.connexion is not None:
+
+            try:
+
+                self.connexion.shutdown(
+                    socket.SHUT_RDWR
+                )
+
+            except OSError:
+
+                pass
+
+            self.connexion.close()
+
+        self.socket.close()
+
+        if self.thread is not None:
+
+            self.thread.join(timeout=2)
+
+
+def scenario_normal(connexion, arret):
+
+    envoyer(connexion, BANNIERE)
+
+    attendre_commande(connexion, b"EHLO")
+
+    envoyer(connexion, REPONSE_EHLO)
+
+    attendre_commande(connexion, b"QUIT")
+
+    envoyer(connexion, b"221 Au revoir\r\n")
+
+
+def scenario_absence_banniere(connexion, arret):
+
+    arret.wait(10)
+
+
+def scenario_banniere_421(connexion, arret):
+
+    envoyer(
+        connexion,
+        b"421 Service indisponible\r\n"
+    )
+
+
+def scenario_banniere_invalide(connexion, arret):
+
+    envoyer(
+        connexion,
+        b"HTTP/1.1 200 OK\r\n"
+    )
+
+
+def scenario_ehlo_refuse(connexion, arret):
+
+    envoyer(connexion, BANNIERE)
+
+    attendre_commande(connexion, b"EHLO")
+
+    envoyer(
+        connexion,
+        b"500 Commande refusee\r\n"
+    )
+
+
+def scenario_ligne_excessive(connexion, arret):
+
+    envoyer(
+        connexion,
+        b"220 " + b"A" * 3000 + b"\r\n"
+    )
+
+
+def scenario_multiligne_excessive(connexion, arret):
+
+    envoyer(connexion, BANNIERE)
+
+    attendre_commande(connexion, b"EHLO")
+
+    envoyer(
+        connexion,
+        b"250-Extension\r\n" * 70
+        + b"250 Fin\r\n"
+    )
+
+
+def scenario_volume_excessif(connexion, arret):
+
+    envoyer(connexion, BANNIERE)
+
+    attendre_commande(connexion, b"EHLO")
+
+    envoyer(
+        connexion,
+        (b"250-" + b"A" * 1000 + b"\r\n") * 20
+        + b"250 Fin\r\n"
+    )
+
+
+def scenario_codes_incoherents(connexion, arret):
+
+    envoyer(
+        connexion,
+        b"220-Premiere ligne\r\n"
+        b"250 Deuxieme ligne\r\n"
+    )
+
+
+def scenario_interruption(connexion, arret):
+
+    return
+
+
+def scenario_starttls_absent(connexion, arret):
+
+    envoyer(connexion, BANNIERE)
+
+    attendre_commande(connexion, b"EHLO")
+
+    envoyer(connexion, REPONSE_EHLO)
+
+    arret.wait(2)
+
+
+def scenario_starttls_refuse(connexion, arret):
+
+    envoyer(connexion, BANNIERE)
+
+    attendre_commande(connexion, b"EHLO")
+
+    envoyer(connexion, REPONSE_EHLO_TLS)
+
+    attendre_commande(connexion, b"STARTTLS")
+
+    envoyer(
+        connexion,
+        b"454 TLS temporairement indisponible\r\n"
+    )
+
+
+def scenario_fin_ligne_invalide(connexion, arret):
+
+    envoyer(
+        connexion,
+        b"220 Fin de ligne incorrecte\n"
+    )
+
+
+def scenario_quit_invalide(connexion, arret):
+
+    envoyer(connexion, BANNIERE)
+
+    attendre_commande(connexion, b"EHLO")
+
+    envoyer(connexion, REPONSE_EHLO)
+
+    attendre_commande(connexion, b"QUIT")
+
+    envoyer(connexion, b"500 QUIT refuse\r\n")
+
+
+def scenario_reponse_lente(connexion, arret):
+
+    envoyer(
+        connexion,
+        b"220-"
+    )
+
+    for _ in range(12):
+
+        if arret.wait(0.7):
+
+            return
+
+        envoyer(connexion, b"A")
+
+
+def executer_diagnostic(arguments):
+
+    debut = time.monotonic()
+
+    execution = subprocess.run(
+        [DIAGNOSTIC, *arguments],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=DELAI_PROCESSUS,
+        check=False
+    )
+
+    duree = round(
+        (time.monotonic() - debut) * 1000,
+        2
+    )
+
+    try:
+
+        resultat = json.loads(
+            execution.stdout
+        )
+
+    except json.JSONDecodeError as erreur:
+
+        raise RuntimeError(
+            "Reponse JSON invalide : "
+            + execution.stderr
+            + execution.stdout[:500]
+        ) from erreur
+
+    if not isinstance(resultat, dict):
+
+        raise RuntimeError(
+            "Structure JSON invalide."
+        )
+
+    return resultat, execution.returncode, duree
+
+
+def effectuer_test(
+    numero,
+    description,
+    statut_attendu,
+    succes_attendu,
+    scenario=None,
+    options=None,
+    code_attendu=0,
+    port=PORT,
+    controle=None
+):
+
+    serveur = None
+
+    bilan = {
+        "numero": numero,
+        "description": description,
+        "attendu": statut_attendu,
+        "obtenu": None,
+        "succes": False,
+        "code_retour": None,
+        "duree_ms": None,
+        "erreur": None
+    }
+
+    try:
+
+        if scenario is not None:
+
+            serveur = ServeurQualification(
+                scenario
+            )
+
+            serveur.demarrer()
+
+        arguments = [
+            ADRESSE,
+            str(port)
+        ]
+
+        if options:
+
+            arguments.extend(options)
+
+        resultat, code, duree = (
+            executer_diagnostic(arguments)
+        )
+
+        bilan["obtenu"] = resultat.get(
+            "statut"
+        )
+
+        bilan["code_retour"] = code
+        bilan["duree_ms"] = duree
+
+        bilan["succes"] = (
+            resultat.get("version_module") == "1.1"
+            and resultat.get("statut") == statut_attendu
+            and resultat.get("succes") is succes_attendu
+            and code == code_attendu
+        )
+
+        if controle is not None:
+
+            if not controle(resultat):
+
+                bilan["succes"] = False
+
+                bilan["erreur"] = (
+                    "Controle complementaire non conforme."
+                )
+
+        if not bilan["succes"]:
+
+            bilan["resultat_diagnostic"] = (
+                resultat
+            )
+
+    except Exception as erreur:
+
+        bilan["erreur"] = str(erreur)
+
+    finally:
+
+        if serveur is not None:
+
+            serveur.fermer()
+
+            if serveur.erreur:
+
+                bilan["erreur_serveur"] = (
+                    serveur.erreur
+                )
+
+    return bilan
+
+
+def afficher_test(bilan):
+
+    etat = (
+        "OK"
+        if bilan["succes"]
+        else "ECHEC"
+    )
+
+    print(
+        f"[{etat:5}] "
+        f"{bilan['numero']:02d} - "
+        f"{bilan['description']}"
+    )
+
+    print(
+        f"        Attendu : "
+        f"{bilan['attendu']}"
+    )
+
+    print(
+        f"        Obtenu  : "
+        f"{bilan['obtenu']}"
+    )
+
+    if bilan["duree_ms"] is not None:
+
+        print(
+            f"        Duree   : "
+            f"{bilan['duree_ms']:.2f} ms"
+        )
+
+    if bilan["erreur"]:
+
+        print(
+            f"        Erreur  : "
+            f"{bilan['erreur']}"
+        )
+
+    print()
+
+
+def verifier_port_disponible():
+
+    with socket.socket(
+        socket.AF_INET,
+        socket.SOCK_STREAM
+    ) as controle:
+
+        controle.setsockopt(
+            socket.SOL_SOCKET,
+            socket.SO_REUSEADDR,
+            1
+        )
+
+        controle.bind((ADRESSE, PORT))
+
+
+def main():
+
+    debut = time.monotonic()
+
+    print("=" * 72)
+    print("RASPIFRONTMAIL - Qualification du diagnostic SMTP")
+    print(f"Version du banc : {VERSION}")
+    print(f"Date            : {date_collecte()}")
+    print(f"Adresse locale  : {ADRESSE}:{PORT}")
+    print("=" * 72)
+    print()
+
+    try:
+
+        verifier_port_disponible()
+
+    except OSError as erreur:
+
+        print(
+            f"Port de qualification indisponible : {erreur}"
+        )
+
+        return 2
+
+    tests = [
+
+        {
+            "description": "Serveur SMTP conforme",
+            "statut_attendu": "disponible",
+            "succes_attendu": True,
+            "scenario": scenario_normal,
+            "controle": lambda r: (
+                r["smtp"]["code_banniere"] == 220
+                and r["smtp"]["code_ehlo"] == 250
+                and r["smtp"]["code_quit"] == 221
+                and r["smtp"]["extensions"].get("size")
+                == "104857600"
+            )
+        },
+
+        {
+            "description": "Connexion refusee",
+            "statut_attendu": "connexion_refusee",
+            "succes_attendu": False
+        },
+
+        {
+            "description": "Absence de banniere",
+            "statut_attendu": "delai_smtp_depasse",
+            "succes_attendu": False,
+            "scenario": scenario_absence_banniere
+        },
+
+        {
+            "description": "Banniere SMTP 421",
+            "statut_attendu": "banniere_smtp_invalide",
+            "succes_attendu": False,
+            "scenario": scenario_banniere_421
+        },
+
+        {
+            "description": "Banniere non SMTP",
+            "statut_attendu": "erreur_protocole_smtp",
+            "succes_attendu": False,
+            "scenario": scenario_banniere_invalide
+        },
+
+        {
+            "description": "Commande EHLO refusee",
+            "statut_attendu": "ehlo_refuse",
+            "succes_attendu": False,
+            "scenario": scenario_ehlo_refuse
+        },
+
+        {
+            "description": "Ligne SMTP excessive",
+            "statut_attendu": "reponse_smtp_excessive",
+            "succes_attendu": False,
+            "scenario": scenario_ligne_excessive
+        },
+
+        {
+            "description": "Nombre excessif de lignes SMTP",
+            "statut_attendu": "reponse_smtp_excessive",
+            "succes_attendu": False,
+            "scenario": scenario_multiligne_excessive
+        },
+
+        {
+            "description": "Volume SMTP excessif",
+            "statut_attendu": "reponse_smtp_excessive",
+            "succes_attendu": False,
+            "scenario": scenario_volume_excessif
+        },
+
+        {
+            "description": "Codes multilignes incoherents",
+            "statut_attendu": "erreur_protocole_smtp",
+            "succes_attendu": False,
+            "scenario": scenario_codes_incoherents
+        },
+
+        {
+            "description": "Interruption de connexion",
+            "statut_attendu": "connexion_smtp_interrompue",
+            "succes_attendu": False,
+            "scenario": scenario_interruption
+        },
+
+        {
+            "description": "STARTTLS non propose",
+            "statut_attendu": "starttls_non_disponible",
+            "succes_attendu": False,
+            "scenario": scenario_starttls_absent,
+            "options": ["--tls"]
+        },
+
+        {
+            "description": "STARTTLS refuse",
+            "statut_attendu": "starttls_refuse",
+            "succes_attendu": False,
+            "scenario": scenario_starttls_refuse,
+            "options": ["--tls"]
+        },
+
+        {
+            "description": "Fin de ligne SMTP incorrecte",
+            "statut_attendu": "erreur_protocole_smtp",
+            "succes_attendu": False,
+            "scenario": scenario_fin_ligne_invalide
+        },
+
+        {
+            "description": "QUIT refuse avec avertissement",
+            "statut_attendu": "disponible",
+            "succes_attendu": True,
+            "scenario": scenario_quit_invalide,
+            "controle": lambda r: (
+                r["smtp"]["code_quit"] == 500
+                and bool(r["smtp"]["avertissement"])
+            )
+        },
+
+        {
+            "description": "Reponse SMTP lente et fragmentee",
+            "statut_attendu": "delai_smtp_depasse",
+            "succes_attendu": False,
+            "scenario": scenario_reponse_lente
+        },
+
+        {
+            "description": "Option inconnue",
+            "statut_attendu": "erreur_arguments",
+            "succes_attendu": False,
+            "options": ["--test"],
+            "code_attendu": 1
+        },
+
+        {
+            "description": "Port SMTP invalide",
+            "statut_attendu": "erreur_arguments",
+            "succes_attendu": False,
+            "port": 65536,
+            "code_attendu": 1
+        }
+    ]
+
+    bilans = []
+
+    for numero, test in enumerate(
+        tests,
+        start=1
+    ):
+
+        bilan = effectuer_test(
+            numero,
+            **test
+        )
+
+        bilans.append(bilan)
+
+        afficher_test(bilan)
+
+    reussites = sum(
+        bilan["succes"]
+        for bilan in bilans
+    )
+
+    echecs = len(bilans) - reussites
+
+    duree = time.monotonic() - debut
+
+    print("=" * 72)
+    print("BILAN DE QUALIFICATION")
+    print("=" * 72)
+    print(f"Tests executes : {len(bilans)}")
+    print(f"Reussites      : {reussites}")
+    print(f"Echecs         : {echecs}")
+    print(f"Duree totale   : {duree:.3f} secondes")
+
+    if echecs:
+
+        print()
+        print("DETAIL DES ECHECS")
+
+        for bilan in bilans:
+
+            if not bilan["succes"]:
+
+                print(
+                    json.dumps(
+                        bilan,
+                        indent=4,
+                        ensure_ascii=False
+                    )
+                )
+
+    print()
+
+    print(
+        "RESULTAT : "
+        + (
+            "QUALIFICATION REUSSIE"
+            if echecs == 0
+            else "QUALIFICATION NON CONFORME"
+        )
+    )
+
+    return 0 if echecs == 0 else 1
+
+
+if __name__ == "__main__":
+
+    sys.exit(main())
+    

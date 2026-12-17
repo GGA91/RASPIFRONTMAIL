@@ -1,0 +1,776 @@
+#!/usr/bin/python3 -I
+
+# ============================================================
+# RASPIFRONTMAIL
+# Gestion des sauvegardes antivirus
+#
+# Inventaire
+# Comparaison
+# Restauration conditionnelle SHA-256
+# ============================================================
+
+import os
+import re
+import sys
+import stat
+import json
+import fcntl
+import syslog
+import hashlib
+import subprocess
+
+from pathlib import Path
+from datetime import datetime
+
+
+
+def coder_erreur(erreur, code, secondes=None):
+    erreur.code_frontmail = code
+    erreur.secondes_frontmail = secondes
+    return erreur
+
+
+os.umask(0o077)
+
+BACKUPS = Path(
+    "/var/backups/frontmail/antivirus"
+)
+
+CONFIG = Path(
+    "/etc/clamav/clamd.conf"
+)
+
+LOCK = "/run/frontmail-antivirus.lock"
+
+EXECUTION = (
+    "/usr/local/sbin/frontmail-execution-antivirus"
+)
+
+MIO = 1024 * 1024
+
+MODELE_IDENTIFIANT = re.compile(
+    r"[0-9]{8}-[0-9]{6}-[a-z0-9_]{8}"
+)
+
+MODELE_EMPREINTE = re.compile(
+    r"[a-f0-9]{64}"
+)
+
+DIRECTIVES = {
+
+    "MaxFileSize": "taille_fichier_octets",
+
+    "MaxScanSize": "taille_analyse_octets",
+
+    "MaxThreads": "threads",
+
+    "MaxRecursion": "recursion",
+
+    "MaxFiles": "fichiers",
+
+    "MaxScanTime": "temps_analyse_ms"
+}
+
+ENVIRONNEMENT = {
+
+    "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+
+    "LANG": "C",
+
+    "LC_ALL": "C"
+}
+
+syslog.openlog(
+
+    "frontmail-antivirus-sauvegardes",
+
+    syslog.LOG_PID,
+
+    syslog.LOG_AUTH
+)
+
+
+# ============================================================
+# Journalisation
+# ============================================================
+
+def journal(message, priorite=syslog.LOG_INFO):
+
+    syslog.syslog(priorite, message)
+
+
+# ============================================================
+# Verification des repertoires
+# ============================================================
+
+def verifier_repertoire(chemin):
+
+    informations = chemin.lstat()
+
+    if not stat.S_ISDIR(informations.st_mode):
+
+        raise coder_erreur(RuntimeError(
+            "Repertoire non valide."
+        ), "fichier_invalide")
+
+    if informations.st_uid != 0:
+
+        raise coder_erreur(RuntimeError(
+            "Proprietaire du repertoire incorrect."
+        ), "permissions_invalides")
+
+    if informations.st_mode & 0o022:
+
+        raise coder_erreur(RuntimeError(
+            "Permissions du repertoire incorrectes."
+        ), "permissions_invalides")
+
+
+# ============================================================
+# Verification des fichiers
+# ============================================================
+
+def verifier_fichier(chemin):
+
+    informations = chemin.lstat()
+
+    if not stat.S_ISREG(informations.st_mode):
+
+        raise coder_erreur(RuntimeError(
+            "Fichier de configuration non valide."
+        ), "fichier_invalide")
+
+    if informations.st_uid != 0:
+
+        raise coder_erreur(RuntimeError(
+            "Proprietaire du fichier incorrect."
+        ), "permissions_invalides")
+
+    if informations.st_mode & 0o022:
+
+        raise coder_erreur(RuntimeError(
+            "Permissions du fichier incorrectes."
+        ), "permissions_invalides")
+
+    if informations.st_size > MIO:
+
+        raise coder_erreur(RuntimeError(
+            "Fichier de configuration trop volumineux."
+        ), "fichier_invalide")
+
+    return informations
+
+
+# ============================================================
+# Lecture securisee
+# ============================================================
+
+def lire_fichier(chemin):
+
+    verifier_fichier(chemin)
+
+    contenu = chemin.read_bytes()
+
+    if len(contenu) > MIO:
+
+        raise coder_erreur(RuntimeError(
+            "Fichier trop volumineux."
+        ), "fichier_invalide")
+
+    return contenu
+
+
+# ============================================================
+# Validation de l'identifiant de sauvegarde
+# ============================================================
+
+def chemin_sauvegarde(identifiant):
+
+    if not MODELE_IDENTIFIANT.fullmatch(
+        identifiant
+    ):
+
+        raise coder_erreur(ValueError(
+            "Identifiant de sauvegarde invalide."
+        ), "identifiant_invalide")
+
+    verifier_repertoire(BACKUPS)
+
+    repertoire = BACKUPS / identifiant
+
+    verifier_repertoire(repertoire)
+
+    fichier = repertoire / "clamd.conf"
+
+    verifier_fichier(fichier)
+
+    return fichier
+
+
+# ============================================================
+# Conversion des tailles en octets
+# ============================================================
+
+def taille_octets(valeur):
+
+    correspondance = re.fullmatch(
+
+        r"([0-9]+)([KMG]?)",
+
+        valeur.upper()
+    )
+
+    if not correspondance:
+
+        raise coder_erreur(ValueError(
+            "Taille invalide : " + valeur
+        ), "parametres_invalides")
+
+    nombre = int(
+        correspondance.group(1)
+    )
+
+    unite = correspondance.group(2)
+
+    multiplicateurs = {
+
+        "": 1,
+
+        "K": 1024,
+
+        "M": MIO,
+
+        "G": 1024 * MIO
+    }
+
+    return nombre * multiplicateurs[unite]
+
+
+# ============================================================
+# Extraction des parametres
+# ============================================================
+
+def extraire_parametres(contenu):
+
+    contenu = contenu.decode("utf-8")
+
+    parametres = {}
+
+    for directive, cle in DIRECTIVES.items():
+
+        valeurs = re.findall(
+
+            r"^[ \t]*"
+
+            + re.escape(directive)
+
+            + r"[ \t]+([^ \t\r\n#]+)"
+              r"[ \t]*(?:#[^\n]*)?$",
+
+            contenu,
+
+            flags=re.MULTILINE
+        )
+
+        if len(valeurs) != 1:
+
+            raise coder_erreur(RuntimeError(
+
+                "Directive absente ou multiple : "
+
+                + directive
+            ), "configuration_invalide")
+
+        valeur = valeurs[0]
+
+        if directive in (
+
+            "MaxFileSize",
+
+            "MaxScanSize"
+
+        ):
+
+            parametres[cle] = taille_octets(
+                valeur
+            )
+
+        else:
+
+            if not re.fullmatch(
+                r"[0-9]+", valeur
+            ):
+
+                raise coder_erreur(ValueError(
+                    "Valeur invalide : " + directive
+                ), "parametres_invalides")
+
+            parametres[cle] = int(valeur)
+
+    return parametres
+
+
+def lire_parametres(fichier):
+
+    return extraire_parametres(
+        lire_fichier(fichier)
+    )
+
+
+# ============================================================
+# Lecture de la configuration et de son empreinte
+# ============================================================
+
+def lire_configuration_actuelle():
+
+    contenu = lire_fichier(CONFIG)
+
+    return {
+
+        "parametres":
+            extraire_parametres(contenu),
+
+        "empreinte":
+            hashlib.sha256(contenu).hexdigest()
+    }
+
+
+# ============================================================
+# Date de creation de la sauvegarde
+# ============================================================
+
+def date_sauvegarde(identifiant):
+
+    return datetime.strptime(
+
+        identifiant[:15],
+
+        "%Y%m%d-%H%M%S"
+
+    ).isoformat(sep=" ")
+
+
+# ============================================================
+# Inventaire des sauvegardes
+# ============================================================
+
+def lister():
+
+    verifier_repertoire(BACKUPS)
+
+    configuration = (
+        lire_configuration_actuelle()
+    )
+
+    actuels = configuration["parametres"]
+
+    sauvegardes = []
+
+    for repertoire in sorted(
+
+        BACKUPS.iterdir(),
+
+        reverse=True
+
+    ):
+
+        identifiant = repertoire.name
+
+        if not MODELE_IDENTIFIANT.fullmatch(
+            identifiant
+        ):
+
+            continue
+
+        try:
+
+            fichier = chemin_sauvegarde(
+                identifiant
+            )
+
+            contenu = lire_fichier(fichier)
+
+            parametres = extraire_parametres(
+                contenu
+            )
+
+            sauvegardes.append({
+
+                "identifiant": identifiant,
+
+                "date_creation":
+                    date_sauvegarde(identifiant),
+
+                "taille_octets":
+                    len(contenu),
+
+                "parametres": parametres,
+
+                "identique":
+                    parametres == actuels,
+
+                "valide": True
+            })
+
+        except Exception as erreur:
+
+            sauvegardes.append({
+
+                "identifiant": identifiant,
+
+                "valide": False,
+
+                "erreur": str(erreur)
+            })
+
+    print(json.dumps({
+
+        "configuration_actuelle": actuels,
+
+        "empreinte_actuelle":
+            configuration["empreinte"],
+
+        "nombre_sauvegardes":
+            len(sauvegardes),
+
+        "sauvegardes": sauvegardes
+
+    }, ensure_ascii=False))
+
+
+# ============================================================
+# Comparaison avec la configuration actuelle
+# ============================================================
+
+def comparer(identifiant):
+
+    fichier = chemin_sauvegarde(
+        identifiant
+    )
+
+    sauvegardes = lire_parametres(fichier)
+
+    configuration = (
+        lire_configuration_actuelle()
+    )
+
+    actuels = configuration["parametres"]
+
+    differences = []
+
+    for directive, cle in DIRECTIVES.items():
+
+        if sauvegardes[cle] != actuels[cle]:
+
+            differences.append({
+
+                "directive": directive,
+
+                "parametre": cle,
+
+                "actuel": actuels[cle],
+
+                "sauvegarde": sauvegardes[cle]
+            })
+
+    print(json.dumps({
+
+        "identifiant": identifiant,
+
+        "date_creation":
+            date_sauvegarde(identifiant),
+
+        "configuration_actuelle": actuels,
+
+        "configuration_sauvegardee":
+            sauvegardes,
+
+        "empreinte_actuelle":
+            configuration["empreinte"],
+
+        "identique":
+            len(differences) == 0,
+
+        "differences": differences
+
+    }, ensure_ascii=False))
+
+
+# ============================================================
+# Preparation des arguments de restauration
+# ============================================================
+
+def arguments_restauration(parametres):
+
+    fichier = parametres[
+        "taille_fichier_octets"
+    ]
+
+    analyse = parametres[
+        "taille_analyse_octets"
+    ]
+
+    duree = parametres[
+        "temps_analyse_ms"
+    ]
+
+    if (
+
+        fichier % MIO != 0
+
+        or analyse % MIO != 0
+
+        or duree % 1000 != 0
+
+    ):
+
+        raise coder_erreur(RuntimeError(
+
+            "Parametres incompatibles avec "
+            "le script d'administration."
+        ), "parametres_invalides")
+
+    return [
+
+        str(fichier // MIO),
+
+        str(analyse // MIO),
+
+        str(parametres["threads"]),
+
+        str(parametres["recursion"]),
+
+        str(parametres["fichiers"]),
+
+        str(duree // 1000)
+    ]
+
+
+# ============================================================
+# Restauration conditionnelle
+# ============================================================
+
+def restaurer(identifiant, empreinte):
+
+    if not MODELE_EMPREINTE.fullmatch(
+        empreinte
+    ):
+
+        raise coder_erreur(ValueError(
+            "Empreinte SHA-256 invalide."
+        ), "empreinte_invalide")
+
+    fichier = chemin_sauvegarde(
+        identifiant
+    )
+
+    parametres = lire_parametres(fichier)
+
+    arguments = arguments_restauration(
+        parametres
+    )
+
+    journal(
+
+        "Demande restauration : "
+
+        + identifiant
+
+        + " - empreinte : "
+
+        + empreinte
+
+        + " - parametres : "
+
+        + " ".join(arguments)
+    )
+
+    # Le script principal effectuera la verification
+    # de l'empreinte sous verrou exclusif.
+
+    resultat = subprocess.run(
+
+        [
+
+            EXECUTION,
+
+            "modifier_si_identique",
+
+            empreinte,
+
+            *arguments
+        ],
+
+        capture_output=True,
+
+        text=True,
+
+        errors="replace",
+
+        cwd="/",
+
+        env=ENVIRONNEMENT
+    )
+
+    if resultat.stdout:
+
+        print(resultat.stdout.strip())
+
+    if resultat.stderr:
+
+        print(
+
+            resultat.stderr.strip(),
+
+            file=sys.stderr
+        )
+
+    if resultat.returncode == 2:
+
+        journal(
+
+            "Resultat detaille indisponible : "
+
+            + identifiant,
+
+            syslog.LOG_WARNING
+        )
+
+        return 2
+
+    if resultat.returncode != 0:
+
+        journal(
+
+            "Echec ou restauration refusee : "
+
+            + identifiant,
+
+            syslog.LOG_ERR
+        )
+
+        return 1
+
+    journal(
+
+        "Restauration terminee : "
+
+        + identifiant
+    )
+
+    print("OK Restauration terminee.")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    print("FRONTMAIL_MESSAGE=restauration_terminee", flush=True)
+
+    return 0
+
+
+# ============================================================
+# Programme principal
+# ============================================================
+
+def main():
+
+    if os.geteuid() != 0:
+
+        raise coder_erreur(PermissionError(
+            "Execution root obligatoire."
+        ), "action_invalide")
+
+    if len(sys.argv) < 2:
+
+        raise coder_erreur(ValueError("Action manquante."), "action_invalide")
+
+    action = sys.argv[1]
+
+    # Restauration :
+    # le verrou exclusif sera pris par le script
+    # principal dans son unite systemd.
+
+    if action == "restaurer":
+
+        if len(sys.argv) != 4:
+
+            raise coder_erreur(ValueError(
+
+                "Identifiant de sauvegarde "
+                "et empreinte SHA-256 attendus."
+            ), "parametres_invalides")
+
+        return restaurer(
+
+            sys.argv[2],
+
+            sys.argv[3]
+        )
+
+    # Consultation sous verrou partage.
+
+    with open(LOCK, "a") as verrou:
+
+        try:
+
+            fcntl.flock(
+
+                verrou,
+
+                fcntl.LOCK_SH | fcntl.LOCK_NB
+            )
+
+        except BlockingIOError:
+
+            raise coder_erreur(RuntimeError(
+
+                "Une operation antivirus "
+                "est deja en cours."
+            ), "operation_cours")
+
+        if action == "lister" and len(sys.argv) == 2:
+
+            lister()
+
+        elif action == "comparer" and len(sys.argv) == 3:
+
+            comparer(sys.argv[2])
+
+        else:
+
+            raise coder_erreur(ValueError(
+                "Action ou arguments non autorises."
+            ), "action_invalide")
+
+    return 0
+
+
+# ============================================================
+# Point d'entree
+# ============================================================
+
+if __name__ == "__main__":
+
+    try:
+
+        sys.exit(main())
+
+    except Exception as erreur:
+
+        journal(
+
+            str(erreur),
+
+            syslog.LOG_ERR
+        )
+
+        print(
+
+            "ERREUR : " + str(erreur),
+
+            file=sys.stderr
+        )
+
+        code = getattr(erreur, "code_frontmail", "erreur_generique")
+        secondes = getattr(erreur, "secondes_frontmail", None)
+        suffixe = "|" + str(secondes) if secondes is not None else ""
+        print("FRONTMAIL_CODE_ERREUR=" + code + suffixe, file=sys.stderr, flush=True)
+        sys.exit(1)

@@ -1,0 +1,136 @@
+#!/usr/bin/python3
+
+import ast
+import os
+import subprocess
+import sys
+
+
+CONFIGURATION = "/etc/frontmail/fetchmail/fetchmailrc"
+
+HOME_FETCHMAIL = "/var/lib/fetchmail"
+
+
+def principal():
+
+    environnement = {
+        "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+        "LC_ALL": "C",
+        "HOME": HOME_FETCHMAIL
+    }
+
+    resultat = subprocess.run(
+        [
+            "/usr/bin/fetchmail",
+            "--fetchmailrc",
+            CONFIGURATION,
+            "--configdump"
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+        env=environnement
+    )
+
+    if resultat.returncode != 0:
+        return 255
+
+    arbre = ast.parse(resultat.stdout)
+
+    for instruction in arbre.body:
+
+        if not isinstance(instruction, ast.Assign):
+            continue
+
+        for cible in instruction.targets:
+
+            if (
+                not isinstance(cible, ast.Name)
+                or cible.id != "fetchmailrc"
+            ):
+                continue
+
+            configuration = instruction.value
+
+            if not isinstance(configuration, ast.Dict):
+                return 255
+
+            for cle, valeur in zip(
+                configuration.keys,
+                configuration.values
+            ):
+
+                if (
+                    not isinstance(cle, ast.Constant)
+                    or cle.value != "servers"
+                ):
+                    continue
+
+                if not isinstance(valeur, ast.List):
+                    return 255
+
+                nombre_actifs = 0
+
+                for serveur in valeur.elts:
+
+                    if not isinstance(serveur, ast.Dict):
+                        return 255
+
+                    actif = None
+
+                    for nom, donnee in zip(
+                        serveur.keys,
+                        serveur.values
+                    ):
+
+                        if (
+                            isinstance(nom, ast.Constant)
+                            and nom.value == "active"
+                        ):
+
+                            if isinstance(donnee, ast.Name):
+
+                                if donnee.id == "TRUE":
+                                    actif = True
+
+                                elif donnee.id == "FALSE":
+                                    actif = False
+
+                            elif isinstance(donnee, ast.Constant):
+
+                                if type(donnee.value) is bool:
+                                    actif = donnee.value
+
+                    if actif is None:
+                        return 255
+
+                    if actif:
+                        nombre_actifs += 1
+
+                print(
+                    "Nombre de comptes actifs : "
+                    + str(nombre_actifs)
+                )
+
+                return 0 if nombre_actifs > 0 else 2
+
+    return 255
+
+
+if __name__ == "__main__":
+
+    try:
+        sys.exit(principal())
+
+    except Exception:
+
+        # Ne jamais afficher les donnees
+        # issues de la configuration Fetchmail.
+
+        print(
+            "Impossible de verifier les comptes Fetchmail.",
+            file=sys.stderr
+        )
+
+        sys.exit(255)

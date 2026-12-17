@@ -1,0 +1,159 @@
+#!/bin/bash
+
+set -euo pipefail
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+
+SERVICE="frontmail-fetchmail.service"
+TAG="frontmail-fetchmail-watchdog"
+LOCK="/run/frontmail-maintenance-fetchmail.lock"
+JOURNAL="/var/lib/frontmail/transactions/fetchmail/transaction.json"
+GESTION="/usr/local/sbin/frontmail-gestion-comptes-fetchmail"
+
+VERIFICATEUR="/usr/local/sbin/frontmail-fetchmail-verifier-comptes"
+
+# --------------------------------------------------
+# Verrou commun avec la maintenance administrative
+# --------------------------------------------------
+
+umask 077
+
+exec 9>"$LOCK"
+
+if ! flock -n 9; then
+
+    logger -t "$TAG" \
+        "Controle reporte - Maintenance en cours"
+
+    exit 0
+
+fi
+
+# --------------------------------------------------
+# Recuperation prioritaire des transactions interrompues
+# --------------------------------------------------
+
+if [ -e "$JOURNAL" ] || [ -L "$JOURNAL" ]; then
+    logger -t "$TAG" "Transaction non finalisee - Recuperation demandee"
+
+    # Le gestionnaire Python prend lui-meme le verrou commun.
+    # Fermer le descripteur avant l'appel pour eviter un interblocage.
+    exec 9>&-
+
+    if "$GESTION" recuperer; then
+        logger -t "$TAG" "Controle de recuperation termine avec succes"
+        exit 0
+    else
+        logger -t "$TAG" "Recuperation non terminee - Nouveau controle au prochain passage"
+        exit 1
+    fi
+fi
+
+# --------------------------------------------------
+# Respecter la desactivation administrative
+# --------------------------------------------------
+
+if ! systemctl is-enabled --quiet "$SERVICE"; then
+    exit 0
+fi
+
+# --------------------------------------------------
+# Verifier si Fetchmail fonctionne deja
+# --------------------------------------------------
+
+if systemctl is-active --quiet "$SERVICE"; then
+    exit 0
+fi
+
+# --------------------------------------------------
+# Verification des comptes actifs
+# --------------------------------------------------
+
+CODE_RETOUR=0
+
+sudo -n -u fetchmail "$VERIFICATEUR" \
+    > /dev/null || CODE_RETOUR=$?
+
+case "$CODE_RETOUR" in
+
+    0)
+        # Au moins un compte actif.
+        ;;
+
+    2)
+        # Aucun compte actif.
+        # Situation normale, aucun redemarrage.
+        exit 0
+        ;;
+
+    *)
+        logger -t "$TAG" \
+            "Erreur de verification des comptes Fetchmail"
+
+        exit 1
+        ;;
+
+esac
+
+# --------------------------------------------------
+# Verifier les services indispensables
+# --------------------------------------------------
+
+for dependency in \
+    postfix.service \
+    spamd.service \
+    clamav-daemon.service \
+    spamass-milter-fetchmail.service \
+    clamav-milter-fetchmail.service
+do
+
+    if ! systemctl is-active --quiet "$dependency"; then
+        exit 0
+    fi
+
+done
+
+# --------------------------------------------------
+# Verifier les sockets des milters
+# --------------------------------------------------
+
+for socket in \
+    /var/spool/postfix/spamass-fetchmail/spamass.sock \
+    /var/spool/postfix/clamav-fetchmail/clamav-milter.ctl
+do
+
+    if [ ! -S "$socket" ]; then
+        exit 0
+    fi
+
+done
+
+# --------------------------------------------------
+# Retablir le service
+# --------------------------------------------------
+
+logger -t "$TAG" \
+    "Dependances disponibles - Redemarrage de Fetchmail"
+
+if systemctl is-failed --quiet "$SERVICE"; then
+
+    systemctl reset-failed "$SERVICE"
+
+fi
+
+systemctl start "$SERVICE"
+
+if ! systemctl is-active --quiet "$SERVICE"; then
+
+    logger -t "$TAG" \
+        "Echec du redemarrage de Fetchmail"
+
+    exit 1
+
+fi
+
+logger -t "$TAG" \
+    "Service Fetchmail redemarre"
+
+exit 0

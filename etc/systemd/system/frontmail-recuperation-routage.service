@@ -1,0 +1,15 @@
+[Unit]
+Description=RASPIFRONTMAIL - Recuperation du routage SMTP
+Before=postfix.service
+After=local-fs.target
+RequiresMountsFor=/etc/frontmail /etc/postfix
+RequiresMountsFor=/var/lib/frontmail/routage-smtp
+RequiresMountsFor=/var/backups/frontmail/routage-smtp
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/local/sbin/frontmail-gestion-routage-smtp recuperer-demarrage
+TimeoutStartSec=180

@@ -1,0 +1,587 @@
+#!/usr/bin/python3 -I
+
+import os
+import sys
+import time
+import fcntl
+import socket
+import struct
+import runpy
+import syslog
+import subprocess
+
+from pathlib import Path
+
+
+
+def coder_erreur(erreur, code, secondes=None):
+    erreur.code_frontmail = code
+    erreur.secondes_frontmail = secondes
+    return erreur
+
+
+os.umask(0o077)
+
+SOCKET = "/run/clamav/clamd.ctl"
+
+LOCK = "/run/frontmail-antivirus.lock"
+
+SCRIPT_PARAMETRES = (
+    "/usr/local/sbin/frontmail-parametres-antivirus"
+)
+
+DERNIERE_ACTUALISATION = Path(
+    "/run/frontmail-antivirus-actualisation"
+)
+
+DELAI_ACTUALISATION = 3600
+
+SERVICES = (
+
+    "clamav-daemon.service",
+    "clamav-daemon.socket",
+    "clamav-freshclam.service",
+    "clamav-milter.service",
+    "postfix.service"
+)
+
+ACTIONS = (
+
+    "verifier",
+    "eicar",
+    "actualiser",
+    "recharger",
+    "redemarrer"
+)
+
+syslog.openlog(
+
+    "frontmail-antivirus-maintenance",
+
+    syslog.LOG_PID,
+
+    syslog.LOG_AUTH
+)
+
+
+# --------------------------------------------------
+# Journalisation
+# --------------------------------------------------
+
+def journal(message, priorite=syslog.LOG_INFO):
+
+    syslog.syslog(priorite, message)
+
+
+# --------------------------------------------------
+# Execution controlee des commandes systeme
+# --------------------------------------------------
+
+def commande(*arguments, timeout=60):
+
+    resultat = subprocess.run(
+
+        list(arguments),
+
+        capture_output=True,
+
+        text=True,
+
+        errors="replace",
+
+        timeout=timeout,
+
+        cwd="/",
+
+        env={
+
+            "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+
+            "LANG": "C",
+
+            "LC_ALL": "C"
+        }
+    )
+
+    if resultat.returncode != 0:
+
+        raise coder_erreur(RuntimeError(
+
+            resultat.stderr.strip()
+
+            or resultat.stdout.strip()
+
+            or "Echec commande systeme."
+        ), "commande_echec")
+
+    return resultat.stdout.strip()
+
+
+# --------------------------------------------------
+# Communication directe avec clamd
+# --------------------------------------------------
+
+def dialogue_clamd(requete, timeout=30):
+
+    with socket.socket(
+
+        socket.AF_UNIX,
+
+        socket.SOCK_STREAM
+
+    ) as connexion:
+
+        connexion.settimeout(timeout)
+
+        connexion.connect(SOCKET)
+
+        connexion.sendall(requete)
+
+        reponse = bytearray()
+
+        while len(reponse) < 65536:
+
+            bloc = connexion.recv(4096)
+
+            if not bloc:
+
+                break
+
+            reponse.extend(bloc)
+
+            if b"\x00" in bloc:
+
+                break
+
+        if not reponse:
+
+            raise coder_erreur(RuntimeError(
+                "Aucune reponse du moteur ClamAV."
+            ), "moteur_indisponible")
+
+        return (
+
+            bytes(reponse)
+
+            .decode("utf-8", errors="replace")
+
+            .rstrip("\x00\r\n")
+        )
+
+
+# --------------------------------------------------
+# Verification du moteur
+# --------------------------------------------------
+
+def verifier():
+
+    for service in SERVICES:
+
+        commande(
+
+            "/usr/bin/systemctl",
+
+            "is-active",
+
+            "--quiet",
+
+            service
+        )
+
+    reponse = dialogue_clamd(
+        b"zPING\x00"
+    )
+
+    if reponse != "PONG":
+
+        raise coder_erreur(RuntimeError(
+            "Reponse inattendue : " + reponse
+        ), "reponse_invalide")
+
+    version = dialogue_clamd(
+        b"zVERSION\x00"
+    )
+
+    journal(
+        "Verification moteur : PONG"
+    )
+
+    journal(
+        "Version moteur : " + version
+    )
+
+    print("OK Tous les services sont actifs.")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    print("FRONTMAIL_MESSAGE=maint_services", flush=True)
+
+    print("OK Moteur ClamAV : PONG")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    print("FRONTMAIL_MESSAGE=maint_pong", flush=True)
+
+    print(version)
+
+
+# --------------------------------------------------
+# Test de detection EICAR
+# --------------------------------------------------
+
+def test_eicar():
+
+    # Signature standard de test antivirus.
+    # Aucun programme malveillant reel.
+
+    signature = (
+
+        b"X5O!P%@AP[4\\PZX54(P^)7CC)7}"
+
+        b"$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+    )
+
+    if len(signature) != 68:
+
+        raise coder_erreur(RuntimeError(
+            "Signature EICAR incorrecte."
+        ), "eicar_echec")
+
+    # Protocole INSTREAM de ClamAV :
+    #
+    # Commande
+    # Longueur du bloc sur 4 octets
+    # Contenu du bloc
+    # Bloc final de longueur zero
+
+    requete = (
+
+        b"zINSTREAM\x00"
+
+        + struct.pack("!I", len(signature))
+
+        + signature
+
+        + struct.pack("!I", 0)
+    )
+
+    reponse = dialogue_clamd(
+
+        requete,
+
+        timeout=180
+    )
+
+    if (
+
+        "EICAR" in reponse.upper()
+
+        and reponse.endswith(" FOUND")
+
+    ):
+
+        journal(
+            "Test EICAR reussi : " + reponse
+        )
+
+        print("OK Test EICAR reussi.")
+        sys.stdout.flush()
+        sys.stderr.flush()
+        print("FRONTMAIL_MESSAGE=maint_eicar", flush=True)
+
+        print(reponse)
+
+        return
+
+    journal(
+
+        "Echec test EICAR : " + reponse,
+
+        syslog.LOG_CRIT
+    )
+
+    raise coder_erreur(RuntimeError(
+
+        "EICAR non detecte correctement : "
+
+        + reponse
+    ), "eicar_echec")
+
+
+# --------------------------------------------------
+# Actualisation des signatures
+# --------------------------------------------------
+
+def actualiser():
+
+    commande(
+
+        "/usr/bin/systemctl",
+
+        "is-active",
+
+        "--quiet",
+
+        "clamav-freshclam.service"
+    )
+
+    maintenant = time.time()
+
+    if DERNIERE_ACTUALISATION.exists():
+
+        derniere = float(
+
+            DERNIERE_ACTUALISATION.read_text()
+
+        )
+
+        restant = DELAI_ACTUALISATION - (
+
+            maintenant - derniere
+        )
+
+        if restant > 0:
+
+            raise coder_erreur(RuntimeError(
+
+                "Actualisation manuelle deja demandee."
+
+                " Attendre encore "
+
+                + str(int(restant) + 1)
+
+                + " secondes."
+            ), "actualisation_attente", int(restant) + 1)
+
+    commande(
+
+        "/usr/bin/systemctl",
+
+        "kill",
+
+        "--kill-whom=main",
+
+        "--signal=SIGUSR1",
+
+        "clamav-freshclam.service"
+    )
+
+    DERNIERE_ACTUALISATION.write_text(
+        str(maintenant)
+    )
+
+    journal(
+        "Verification des signatures demandee."
+    )
+
+    print(
+        "OK Demande transmise a FreshClam."
+    )
+    sys.stdout.flush()
+    sys.stderr.flush()
+    print("FRONTMAIL_MESSAGE=maint_freshclam", flush=True)
+
+    print(
+        "Consulter les journaux pour le resultat."
+    )
+    sys.stdout.flush()
+    sys.stderr.flush()
+    print("FRONTMAIL_MESSAGE=maint_journaux", flush=True)
+
+
+# --------------------------------------------------
+# Rechargement des signatures dans clamd
+# --------------------------------------------------
+
+def recharger():
+
+    reponse = dialogue_clamd(
+        b"zRELOAD\x00"
+    )
+
+    if reponse != "RELOADING":
+
+        raise coder_erreur(RuntimeError(
+
+            "Reponse inattendue : " + reponse
+        ), "reponse_invalide")
+
+    journal(
+        "Rechargement des signatures demande."
+    )
+
+    print(
+        "OK Rechargement demande au moteur."
+    )
+    sys.stdout.flush()
+    sys.stderr.flush()
+    print("FRONTMAIL_MESSAGE=maint_reload", flush=True)
+
+    print(
+        "Consulter les journaux pour la fin du chargement."
+    )
+    sys.stdout.flush()
+    sys.stderr.flush()
+    print("FRONTMAIL_MESSAGE=maint_journaux_reload", flush=True)
+
+
+# --------------------------------------------------
+# Redemarrage controle
+# --------------------------------------------------
+
+def redemarrer():
+
+    fonctions = runpy.run_path(
+
+        SCRIPT_PARAMETRES,
+
+        run_name="frontmail_antivirus_import"
+    )
+
+    fonction = fonctions.get(
+        "redemarrer_services"
+    )
+
+    if not callable(fonction):
+
+        raise coder_erreur(RuntimeError(
+
+            "Fonction de redemarrage indisponible."
+        ), "erreur_generique")
+
+    journal(
+        "Demande de redemarrage antivirus."
+    )
+
+    fonction()
+
+    # Le script importe peut modifier
+    # l'identifiant syslog.
+
+    syslog.openlog(
+
+        "frontmail-antivirus-maintenance",
+
+        syslog.LOG_PID,
+
+        syslog.LOG_AUTH
+    )
+
+    journal(
+        "Redemarrage antivirus termine."
+    )
+
+    print(
+        "OK Services antivirus operationnels."
+    )
+    sys.stdout.flush()
+    sys.stderr.flush()
+    print("FRONTMAIL_MESSAGE=maint_restart", flush=True)
+
+
+# --------------------------------------------------
+# Programme principal
+# --------------------------------------------------
+
+def main():
+
+    if os.geteuid() != 0:
+
+        raise coder_erreur(PermissionError(
+
+            "Execution root obligatoire."
+        ), "action_invalide")
+
+    if len(sys.argv) != 2:
+
+        raise coder_erreur(ValueError(
+
+            "Une seule action est attendue."
+        ), "action_invalide")
+
+    action = sys.argv[1]
+
+    if action not in ACTIONS:
+
+        raise coder_erreur(ValueError(
+            "Action non autorisee."
+        ), "action_invalide")
+
+    fonctions = {
+
+        "verifier": verifier,
+
+        "eicar": test_eicar,
+
+        "actualiser": actualiser,
+
+        "recharger": recharger,
+
+        "redemarrer": redemarrer
+    }
+
+    with open(LOCK, "a") as verrou:
+
+        try:
+
+            fcntl.flock(
+
+                verrou,
+
+                fcntl.LOCK_EX | fcntl.LOCK_NB
+            )
+
+        except BlockingIOError:
+
+            raise coder_erreur(RuntimeError(
+
+                "Une operation antivirus est deja en cours."
+            ), "operation_cours")
+
+        journal(
+            "Debut maintenance : " + action
+        )
+
+        fonctions[action]()
+
+        journal(
+            "Fin maintenance : " + action
+        )
+
+    return 0
+
+
+if __name__ == "__main__":
+
+    try:
+
+        sys.exit(main())
+
+    except Exception as erreur:
+
+        syslog.openlog(
+
+            "frontmail-antivirus-maintenance",
+
+            syslog.LOG_PID,
+
+            syslog.LOG_AUTH
+        )
+
+        journal(
+
+            str(erreur),
+
+            syslog.LOG_ERR
+        )
+
+        print(
+
+            "ERREUR : " + str(erreur),
+
+            file=sys.stderr
+        )
+
+        code = getattr(erreur, "code_frontmail", "erreur_generique")
+        secondes = getattr(erreur, "secondes_frontmail", None)
+        suffixe = "|" + str(secondes) if secondes is not None else ""
+        print("FRONTMAIL_CODE_ERREUR=" + code + suffixe, file=sys.stderr, flush=True)
+        sys.exit(1)

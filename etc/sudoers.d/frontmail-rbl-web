@@ -1,0 +1,2 @@
+# RASPIFRONTMAIL : passerelle RBL Web, aucun argument autorisé.
+www-data ALL=(root) NOPASSWD: NOSETENV: /usr/local/sbin/frontmail-rbl-web ""

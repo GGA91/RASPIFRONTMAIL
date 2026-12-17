@@ -1,0 +1,6 @@
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-execution-maintenance verifier
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-execution-maintenance eicar
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-execution-maintenance actualiser
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-execution-maintenance recharger
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-execution-maintenance redemarrer
+

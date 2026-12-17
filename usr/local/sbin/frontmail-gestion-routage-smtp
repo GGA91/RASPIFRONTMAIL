@@ -1,0 +1,1140 @@
+#!/usr/bin/python3 -I
+"""RASPIFRONTMAIL - Gestion du routage SMTP - version 1.3.1."""
+import os
+import sys
+import json
+import fcntl
+import syslog
+from pathlib import Path
+
+VERSION = "1.3.1"
+sys.path.insert(0, "/usr/local/lib/frontmail")
+import routage_metier as metier
+import routage_nettoyage as nettoyage
+import routage_transaction as transaction
+
+
+VERSION_METIER = metier.VERSION
+
+VERSION_TRANSACTION = transaction.VERSION
+VERSION_NETTOYAGE = nettoyage.VERSION
+
+os.umask(0o077)
+
+
+# ============================================================
+# Fonctions generales
+# ============================================================
+
+def journal(message, priorite=syslog.LOG_INFO):
+
+    metier.journal(message, priorite)
+
+
+def retourner(donnees):
+
+    donnees = dict(donnees)
+    donnees["version_moteur"] = VERSION
+    metier.retourner(donnees)
+
+
+def date_collecte():
+
+    return metier.date_collecte()
+
+
+def verifier_versions():
+
+    if VERSION_METIER != "1.2":
+
+        raise RuntimeError(
+            "Version du module metier non supportee : "
+            f"{VERSION_METIER}"
+        )
+
+    if VERSION_TRANSACTION != "1.0":
+
+        raise RuntimeError(
+            "Version du module transactionnel "
+            "non supportee : "
+            f"{VERSION_TRANSACTION}"
+        )
+
+
+    if VERSION_NETTOYAGE != "1.0":
+        raise RuntimeError(f"Version nettoyage non supportee : {VERSION_NETTOYAGE}")
+
+
+# ============================================================
+# Consultation
+# ============================================================
+
+def consulter(configuration):
+
+    resultat = metier.consulter(
+        configuration
+    )
+
+    resultat["version_moteur"] = VERSION
+
+    resultat["version_nettoyage"] = VERSION_NETTOYAGE
+    resultat["version_metier"] = VERSION_METIER
+
+    resultat["version_transaction"] = (
+        VERSION_TRANSACTION
+    )
+
+    resultat["transaction_presente"] = (
+        transaction.transaction_presente()
+    )
+
+    return resultat
+
+
+# ============================================================
+# Verification
+# ============================================================
+
+def verifier(configuration):
+
+    resultat = metier.verifier_configuration(
+        configuration
+    )
+
+    resultat["version_moteur"] = VERSION
+
+    resultat["transaction_presente"] = (
+        transaction.transaction_presente()
+    )
+
+    if resultat["transaction_presente"]:
+
+        resultat["conforme"] = False
+
+        resultat["erreurs"].append(
+            "Transaction persistante non resolue."
+        )
+
+    return resultat
+
+
+# ============================================================
+# Simulation
+# ============================================================
+
+def simuler(configuration, demande):
+
+    transaction.exiger_absence_transaction()
+
+    resultat = metier.simuler(
+        configuration,
+        demande
+    )
+
+    resultat["version_moteur"] = VERSION
+
+    return resultat
+
+
+# ============================================================
+# Etat transactionnel
+# ============================================================
+
+def etat_transaction():
+
+    resultat = transaction.consulter_etat()
+
+    resultat["version_moteur"] = VERSION
+
+    resultat["date_collecte"] = date_collecte()
+
+    return resultat
+
+
+# ============================================================
+# Lecture de la configuration sauvegardee
+# ============================================================
+
+def lire_configuration_sauvegardee(sauvegarde):
+
+    fichier = (
+        sauvegarde / metier.CONFIG.name
+    )
+
+    with fichier.open(
+        "r",
+        encoding="utf-8"
+    ) as flux:
+
+        configuration = json.load(
+            flux,
+            object_pairs_hook=metier.sans_doublons
+        )
+
+    metier.valider_configuration(
+        configuration
+    )
+
+    return configuration
+
+
+# ============================================================
+# Verification des fichiers apres restauration
+# ============================================================
+
+def verifier_fichiers_restaures(journal_transaction):
+
+    manifeste = journal_transaction["fichiers"]
+
+    for fichier in metier.FICHIERS_SAUVEGARDE:
+
+        informations = (
+            transaction.informations_fichier(
+                fichier
+            )
+        )
+
+        attendu = manifeste[fichier.name]
+
+        if informations != attendu:
+
+            raise RuntimeError(
+                "Fichier restaure non conforme : "
+                f"{fichier}"
+            )
+
+
+# ============================================================
+# Restauration physique des fichiers
+# ============================================================
+
+def restaurer_fichiers(
+    sauvegarde,
+    journal_transaction
+):
+
+    transports_modifies = (
+        journal_transaction["transports_modifies"]
+    )
+
+    domaines_modifies = (
+        journal_transaction["domaines_modifies"]
+    )
+
+    domaine_ajoute = (
+        journal_transaction["domaine_ajoute"]
+    )
+
+    # Annulation de l'ajout d'un domaine :
+    # restauration de main.cf avant les transports.
+
+    if domaines_modifies and domaine_ajoute:
+
+        metier.restaurer_fichier(
+            sauvegarde / metier.MAIN_CF.name,
+            metier.MAIN_CF
+        )
+
+    # Restauration des transports.
+
+    if transports_modifies:
+
+        metier.restaurer_fichier(
+            sauvegarde / metier.TRANSPORT.name,
+            metier.TRANSPORT
+        )
+
+        metier.restaurer_fichier(
+            sauvegarde / metier.TRANSPORT_DB.name,
+            metier.TRANSPORT_DB
+        )
+
+    # Annulation de la suppression d'un domaine :
+    # restauration des transports avant main.cf.
+
+    if domaines_modifies and not domaine_ajoute:
+
+        metier.restaurer_fichier(
+            sauvegarde / metier.MAIN_CF.name,
+            metier.MAIN_CF
+        )
+
+    # Restauration du JSON.
+
+    metier.restaurer_fichier(
+        sauvegarde / metier.CONFIG.name,
+        metier.CONFIG
+    )
+
+
+# ============================================================
+# Recuperation d'une transaction persistante
+# ============================================================
+
+def recuperer_transaction(rechargement=True):
+
+    try:
+        journal_transaction = transaction.lire_transaction()
+    except Exception as erreur:
+        journal(f"ECHEC LECTURE JOURNAL PERSISTANT - {erreur}", syslog.LOG_CRIT)
+        raise
+
+    if journal_transaction is None:
+
+        return {
+            "succes": True,
+            "version_moteur": VERSION,
+            "date_collecte": date_collecte(),
+            "transaction_presente": False,
+            "recuperation_effectuee": False,
+            "postfix_recharge": False,
+            "message": (
+                "Aucune transaction a recuperer."
+            )
+        }
+
+    try:
+
+        journal(
+            "Debut recuperation persistante - "
+            f"action={journal_transaction['action']} - "
+            f"sauvegarde="
+            f"{journal_transaction['sauvegarde']}",
+            syslog.LOG_WARNING
+        )
+
+        # Controle complet AVANT restauration.
+
+        sauvegarde = (
+            transaction.verifier_integrite_sauvegarde(
+                journal_transaction
+            )
+        )
+
+        configuration_initiale = (
+            lire_configuration_sauvegardee(
+                sauvegarde
+            )
+        )
+
+        # Cette operation peut etre relancee
+        # si une precedente restauration a ete
+        # brutalement interrompue.
+
+        restaurer_fichiers(
+            sauvegarde,
+            journal_transaction
+        )
+
+        # Verification octet par octet par SHA-256,
+        # tailles, proprietaires et permissions.
+
+        verifier_fichiers_restaures(
+            journal_transaction
+        )
+
+        configuration_restauree = (
+            metier.lire_configuration()
+        )
+
+        if (
+            configuration_restauree
+            != configuration_initiale
+        ):
+
+            raise RuntimeError(
+                "Configuration JSON restauree "
+                "non conforme."
+            )
+
+        verification = metier.verifier_configuration(configuration_restauree)
+        verification["version_moteur"] = VERSION
+        verification["version_metier"] = VERSION_METIER
+
+        if not verification["conforme"]:
+
+            raise RuntimeError(
+                "Configuration restauree incoherente : "
+                + " ; ".join(
+                    verification["erreurs"]
+                )
+            )
+
+        metier.commande(
+            "/usr/sbin/postfix",
+            "check"
+        )
+
+        postfix_recharge = False
+
+        necessite_rechargement = (
+            journal_transaction["transports_modifies"]
+            or journal_transaction["domaines_modifies"]
+        )
+
+        # Au demarrage, Postfix n'est pas encore lance.
+        # Aucun reload ne doit etre effectue.
+
+        if (
+            rechargement
+            and necessite_rechargement
+        ):
+
+            metier.commande(
+                "/usr/sbin/postfix",
+                "reload"
+            )
+
+            postfix_recharge = True
+
+        # La recuperation est terminee.
+        # Le journal peut maintenant etre supprime.
+
+        transaction.terminer_transaction(
+            journal_transaction
+        )
+
+        journal(
+            "Recuperation persistante terminee - "
+            f"sauvegarde={sauvegarde} - "
+            f"postfix_recharge={postfix_recharge}",
+            syslog.LOG_WARNING
+        )
+
+        return {
+            "succes": True,
+            "version_moteur": VERSION,
+            "date_collecte": date_collecte(),
+            "transaction_presente": False,
+            "recuperation_effectuee": True,
+            "postfix_recharge": postfix_recharge,
+            "sauvegarde": str(sauvegarde),
+            "verification": verification
+        }
+
+    except BaseException as erreur:
+
+        journal(
+            "ECHEC RECUPERATION PERSISTANTE - "
+            f"{erreur} - "
+            f"sauvegarde="
+            f"{journal_transaction['sauvegarde']}",
+            syslog.LOG_CRIT
+        )
+
+        raise RuntimeError(
+            "Recuperation persistante impossible "
+            "ou cloture incertaine. "
+            "Intervention requise. "
+            f"Sauvegarde : "
+            f"{journal_transaction['sauvegarde']} "
+            f"- Erreur : {erreur}"
+        ) from erreur
+
+
+# ============================================================
+# Maintenance apres recuperation (sous verrou commun)
+# ============================================================
+
+def nettoyer_residus():
+    transaction.exiger_absence_transaction()
+    resultat = nettoyage.nettoyer()
+    resultat["version_moteur"] = VERSION
+    return resultat
+
+
+def recuperer(rechargement=True):
+    resultat = recuperer_transaction(rechargement)
+    # Ne jamais masquer un echec de restauration.
+    transaction.exiger_absence_transaction()
+
+    # Au demarrage, verifier aussi le routage sans journal.
+    if not rechargement and not resultat["recuperation_effectuee"]:
+        verification = verifier(metier.lire_configuration())
+        if not verification["conforme"]:
+            raise RuntimeError(
+                "Routage incoherent au demarrage : "
+                + " ; ".join(verification["erreurs"])
+            )
+
+    # La maintenance ne remet pas en cause une restauration valide.
+    try:
+        maintenance = nettoyer_residus()
+        if not maintenance["succes"]:
+            journal("Nettoyage residuel incomplet", syslog.LOG_WARNING)
+    except Exception as erreur:
+        journal(f"Nettoyage residuel impossible : {erreur}", syslog.LOG_WARNING)
+        maintenance = {
+            "succes": False,
+            "version_module": VERSION_NETTOYAGE,
+            "erreur": str(erreur)
+        }
+
+    resultat["nettoyage"] = maintenance
+    return resultat
+
+
+# ============================================================
+# Preparation du JSON temporaire
+# ============================================================
+
+def preparer_json(nouvelle, temporaires):
+
+    contenu_json = json.dumps(
+        nouvelle,
+        ensure_ascii=False,
+        indent=4
+    ) + "\n"
+
+    json_temporaire = metier.preparer_fichier(
+        metier.CONFIG,
+        contenu_json
+    )
+
+    temporaires.append(json_temporaire)
+
+    with json_temporaire.open(
+        "r",
+        encoding="utf-8"
+    ) as fichier:
+
+        verification = json.load(
+            fichier,
+            object_pairs_hook=metier.sans_doublons
+        )
+
+    metier.valider_configuration(
+        verification
+    )
+
+    if verification != nouvelle:
+
+        raise RuntimeError(
+            "JSON temporaire non conforme."
+        )
+
+    return json_temporaire
+
+
+# ============================================================
+# Preparation du transport temporaire
+# ============================================================
+
+def preparer_transport(transports, temporaires):
+
+    transport_temporaire = (
+        metier.preparer_fichier(
+            metier.TRANSPORT,
+            metier.contenu_transport(
+                transports
+            )
+        )
+    )
+
+    temporaires.append(
+        transport_temporaire
+    )
+
+    db_temporaire = Path(
+        str(transport_temporaire) + ".db"
+    )
+
+    temporaires.append(db_temporaire)
+
+    metier.commande(
+        "/usr/sbin/postmap",
+        f"hash:{transport_temporaire}"
+    )
+
+    metier.reprendre_permissions(
+        metier.TRANSPORT_DB,
+        db_temporaire
+    )
+
+    metier.synchroniser_fichier(
+        db_temporaire
+    )
+
+    table_compilee = metier.lire_table(
+        metier.commande(
+            "/usr/sbin/postmap",
+            "-s",
+            f"hash:{transport_temporaire}"
+        )
+    )
+
+    erreurs = metier.comparer_tables(
+        transports,
+        table_compilee,
+        "transport temporaire"
+    )
+
+    if erreurs:
+
+        raise RuntimeError(
+            "Compilation non conforme : "
+            + " ; ".join(erreurs)
+        )
+
+    return (
+        transport_temporaire,
+        db_temporaire
+    )
+
+
+# ============================================================
+# Nettoyage des fichiers temporaires
+# ============================================================
+
+def nettoyer_temporaires(temporaires):
+
+    for temporaire in temporaires:
+
+        try:
+
+            temporaire.unlink(
+                missing_ok=True
+            )
+
+        except OSError as erreur:
+
+            journal(
+                "Nettoyage temporaire impossible - "
+                f"{temporaire} : {erreur}",
+                syslog.LOG_WARNING
+            )
+
+
+# ============================================================
+# Verification finale d'une transaction
+# ============================================================
+
+def verifier_application(nouvelle):
+
+    configuration_appliquee = (
+        metier.lire_configuration()
+    )
+
+    if configuration_appliquee != nouvelle:
+
+        raise RuntimeError(
+            "Configuration appliquee non conforme."
+        )
+
+    verification = (
+        metier.verifier_configuration(
+            configuration_appliquee
+        )
+    )
+
+    if not verification["conforme"]:
+
+        raise RuntimeError(
+            "Verification finale en echec : "
+            + " ; ".join(
+                verification["erreurs"]
+            )
+        )
+
+
+# ============================================================
+# Application transactionnelle persistante
+# ============================================================
+
+def appliquer(configuration, demande):
+
+    transaction.exiger_absence_transaction()
+
+    resultat = metier.preparer_modification(
+        configuration,
+        demande
+    )
+
+    nouvelle = resultat[
+        "configuration_proposee"
+    ]
+
+    transports = resultat[
+        "transports_proposes"
+    ]
+
+    transports_modifies = bool(
+        resultat["modifications_transport"]
+    )
+
+    domaines_modifies = bool(
+        resultat["domaines_ajoutes"]
+        or resultat["domaines_supprimes"]
+    )
+
+    domaine_ajoute = bool(
+        resultat["domaines_ajoutes"]
+    )
+
+    domaine_supprime = bool(
+        resultat["domaines_supprimes"]
+    )
+
+    postfix_a_recharger = (
+        transports_modifies
+        or domaines_modifies
+    )
+
+    configuration_modifiee = (
+        nouvelle != configuration
+    )
+
+    # Operation sans modification.
+
+    if not configuration_modifiee:
+
+        journal(
+            "Operation sans modification - "
+            f"action={resultat['action']}"
+        )
+
+        return {
+            "succes": True,
+            "version_moteur": VERSION,
+            "simulation": False,
+            "configuration_modifiee": False,
+            "transports_modifies": False,
+            "domaines_modifies": False,
+            "postfix_recharge": False,
+            "transaction_presente": False,
+            "sauvegarde": None,
+            "date_collecte": date_collecte(),
+            **resultat
+        }
+
+    metier.commande(
+        "/usr/sbin/postfix",
+        "check"
+    )
+
+    # Sauvegarde complete et synchronisee.
+
+    sauvegarde = (
+        metier.sauvegarder_configuration()
+    )
+
+    temporaires = []
+
+    journal_transaction = None
+
+    transport_temporaire = None
+
+    db_temporaire = None
+
+    try:
+
+        # ====================================================
+        # PHASE 1 - Preparation
+        # Aucun fichier de production n'est modifie.
+        # ====================================================
+
+        json_temporaire = preparer_json(
+            nouvelle,
+            temporaires
+        )
+
+        if transports_modifies:
+
+            (
+                transport_temporaire,
+                db_temporaire
+            ) = preparer_transport(
+                transports,
+                temporaires
+            )
+
+        if domaine_supprime:
+
+            metier.verifier_suppression_domaine(
+                configuration,
+                resultat["domaine"]
+            )
+
+        # ====================================================
+        # PHASE 2 - Journal persistant
+        # Ecriture et fsync AVANT modification.
+        # ====================================================
+
+        journal_transaction = (
+            transaction.commencer_transaction(
+                sauvegarde=sauvegarde,
+                action=resultat["action"],
+                identifiant=resultat["identifiant"],
+                domaine=resultat["domaine"],
+                transports_modifies=transports_modifies,
+                domaines_modifies=domaines_modifies,
+                domaine_ajoute=domaine_ajoute
+            )
+        )
+
+        journal(
+            "Debut transaction persistante - "
+            f"action={resultat['action']} - "
+            f"serveur={resultat['identifiant']} - "
+            f"domaine={resultat['domaine']} - "
+            f"sauvegarde={sauvegarde}"
+        )
+
+        # ====================================================
+        # PHASE 3 - Mise en production
+        # ====================================================
+
+        # En cas de suppression, modifier main.cf
+        # avant de supprimer la route.
+
+        if domaine_supprime:
+
+            metier.appliquer_domaines(
+                nouvelle
+            )
+
+        if transports_modifies:
+
+            metier.remplacer_fichier(
+                transport_temporaire,
+                metier.TRANSPORT
+            )
+
+            metier.remplacer_fichier(
+                db_temporaire,
+                metier.TRANSPORT_DB
+            )
+
+        # En cas d'ajout, installer le transport
+        # avant d'autoriser le domaine.
+
+        if domaine_ajoute:
+
+            metier.appliquer_domaines(
+                nouvelle
+            )
+
+        metier.remplacer_fichier(
+            json_temporaire,
+            metier.CONFIG
+        )
+
+        # ====================================================
+        # PHASE 4 - Validation
+        # ====================================================
+
+        verifier_application(
+            nouvelle
+        )
+
+        if postfix_a_recharger:
+
+            metier.commande(
+                "/usr/sbin/postfix",
+                "check"
+            )
+
+            metier.commande(
+                "/usr/sbin/postfix",
+                "reload"
+            )
+
+    except BaseException as erreur:
+
+        journal(
+            "Echec transaction persistante - "
+            f"{erreur}",
+            syslog.LOG_ERR
+        )
+
+        # Si aucun journal n'a ete cree,
+        # la production n'a pas ete modifiee.
+
+        if journal_transaction is None:
+
+            if transaction.transaction_presente():
+
+                journal(
+                    "Journal cree mais preparation "
+                    "non terminee.",
+                    syslog.LOG_CRIT
+                )
+
+                raise RuntimeError(
+                    "Preparation interrompue. "
+                    "Journal persistant present. "
+                    "Recuperation obligatoire."
+                ) from erreur
+
+            raise RuntimeError(
+                "Preparation impossible. "
+                "Configuration de production inchangee."
+            ) from erreur
+
+        # Le journal existe :
+        # utiliser le meme moteur de restauration
+        # que lors d'une recuperation au demarrage.
+
+        try:
+
+            recuperer(
+                rechargement=True
+            )
+
+        except BaseException as restauration:
+
+            raise RuntimeError(
+                "Restauration impossible. "
+                "Intervention requise. "
+                f"Sauvegarde : {sauvegarde}"
+            ) from restauration
+
+        raise RuntimeError(
+            "Transaction annulee. "
+            "Configuration restauree."
+        ) from erreur
+
+    finally:
+
+        nettoyer_temporaires(
+            temporaires
+        )
+
+    # ========================================================
+    # PHASE 5 - Validation definitive
+    #
+    # La cloture est separee du bloc de restauration.
+    # Une erreur de fsync apres unlink ne doit pas provoquer
+    # une nouvelle restauration sans journal persistant.
+    # ========================================================
+
+    try:
+
+        transaction.terminer_transaction(
+            journal_transaction
+        )
+
+    except BaseException as erreur:
+
+        journal(
+            "ECHEC CLOTURE TRANSACTION - "
+            f"{erreur} - "
+            f"sauvegarde={sauvegarde}",
+            syslog.LOG_CRIT
+        )
+
+        raise RuntimeError(
+            "Configuration appliquee mais cloture "
+            "transactionnelle incertaine. "
+            "Verifier l'etat transactionnel. "
+            f"Sauvegarde : {sauvegarde}"
+        ) from erreur
+
+    journal(
+        "Transaction persistante terminee - "
+        f"action={resultat['action']} - "
+        f"serveur={resultat['identifiant']} - "
+        f"domaine={resultat['domaine']} - "
+        f"routes modifiees="
+        f"{len(resultat['modifications_transport'])}"
+    )
+
+    return {
+        "succes": True,
+        "version_moteur": VERSION,
+        "simulation": False,
+        "configuration_modifiee": True,
+        "transports_modifies": transports_modifies,
+        "domaines_modifies": domaines_modifies,
+        "postfix_recharge": postfix_a_recharger,
+        "transaction_presente": False,
+        "sauvegarde": str(sauvegarde),
+        "date_collecte": date_collecte(),
+        **resultat
+    }
+
+
+# ============================================================
+# Programme principal
+# ============================================================
+
+def main():
+
+    if os.geteuid() != 0:
+
+        raise PermissionError(
+            "Execution root obligatoire."
+        )
+
+    verifier_versions()
+
+    if len(sys.argv) != 2:
+
+        raise ValueError(
+            "Une commande est attendue."
+        )
+
+    action = sys.argv[1]
+
+    commandes_autorisees = {
+        "consulter",
+        "verifier",
+        "simuler",
+        "appliquer",
+        "etat-transaction",
+        "recuperer",
+        "recuperer-demarrage",
+        "inventaire-temporaires",
+        "nettoyer-temporaires"
+    }
+
+    if action not in commandes_autorisees:
+
+        raise ValueError(
+            "Commande non autorisee."
+        )
+
+    demande = None
+
+    if action in {
+        "simuler",
+        "appliquer"
+    }:
+
+        demande = metier.lire_demande()
+
+    # Toutes les operations transactionnelles
+    # utilisent le verrou commun Postfix.
+
+    with metier.VERROU.open("a") as verrou:
+
+        fcntl.flock(
+            verrou,
+            fcntl.LOCK_EX
+        )
+
+        # IMPORTANT :
+        # Ces commandes sont traitees AVANT
+        # la lecture du JSON de production.
+        #
+        # Une configuration JSON corrompue ne doit
+        # jamais empecher sa propre restauration.
+
+        if action == "inventaire-temporaires":
+            retourner(nettoyage.inventorier())
+            return 0
+
+        if action == "nettoyer-temporaires":
+            resultat = nettoyer_residus()
+            retourner(resultat)
+            return 0 if resultat["succes"] else 1
+
+        if action == "etat-transaction":
+
+            retourner(
+                etat_transaction()
+            )
+
+            return 0
+
+        if action == "recuperer":
+
+            retourner(
+                recuperer(
+                    rechargement=True
+                )
+            )
+
+            return 0
+
+        if action == "recuperer-demarrage":
+
+            retourner(
+                recuperer(
+                    rechargement=False
+                )
+            )
+
+            return 0
+
+        # Interdiction de toute nouvelle transaction
+        # tant qu'un journal persistant existe.
+
+        if action in {
+            "simuler",
+            "appliquer"
+        }:
+
+            transaction.exiger_absence_transaction()
+
+        configuration = (
+            metier.lire_configuration()
+        )
+
+        if action == "consulter":
+
+            retourner(
+                consulter(configuration)
+            )
+
+        elif action == "verifier":
+
+            resultat = verifier(
+                configuration
+            )
+
+            retourner(resultat)
+
+            if not resultat["conforme"]:
+
+                return 1
+
+        elif action == "simuler":
+
+            retourner(
+                simuler(
+                    configuration,
+                    demande
+                )
+            )
+
+        elif action == "appliquer":
+
+            retourner(
+                appliquer(
+                    configuration,
+                    demande
+                )
+            )
+
+    return 0
+
+
+# ============================================================
+# Point d'entree
+# ============================================================
+
+if __name__ == "__main__":
+
+    try:
+
+        sys.exit(main())
+
+    except Exception as erreur:
+
+        journal(
+            str(erreur),
+            syslog.LOG_ERR
+        )
+
+        resultat = {
+            "succes": False,
+            "version_moteur": VERSION,
+            "erreur": str(erreur)
+        }
+        if isinstance(erreur, (metier.ErreurMetier, transaction.TransactionPresente)):
+            resultat["code_erreur"] = erreur.code
+            resultat["parametres_erreur"] = getattr(erreur, "parametres", {})
+        retourner(resultat)
+
+        sys.exit(1)

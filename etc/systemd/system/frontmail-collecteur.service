@@ -1,0 +1,23 @@
+[Unit]
+Description=RASPIFRONTMAIL - Collecte des statistiques
+After=mariadb.service
+Requires=mariadb.service
+
+[Service]
+Type=oneshot
+User=frontmail
+Group=frontmail
+SupplementaryGroups=adm
+WorkingDirectory=/opt/raspifrontmail/scripts
+ExecStart=/usr/bin/php /opt/raspifrontmail/scripts/collecteur.php
+
+TimeoutStartSec=120
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=frontmail-collecteur
+
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+UMask=0027

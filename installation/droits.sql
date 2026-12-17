@@ -1,0 +1,17 @@
+CREATE USER IF NOT EXISTS 'www-data'@'localhost' IDENTIFIED VIA unix_socket;
+CREATE USER IF NOT EXISTS 'frontmail'@'localhost' IDENTIFIED VIA unix_socket;
+CREATE USER IF NOT EXISTS 'spamass-milter'@'localhost' IDENTIFIED VIA unix_socket;
+GRANT SELECT ON frontmail_db.* TO 'www-data'@'localhost';
+GRANT INSERT, DELETE ON frontmail_db.tentatives_connexion TO 'www-data'@'localhost';
+GRANT INSERT ON frontmail_db.journal_connexions TO 'www-data'@'localhost';
+GRANT INSERT, UPDATE, DELETE ON frontmail_db.reinitialisation_mdp TO 'www-data'@'localhost';
+GRANT INSERT (nom,actif,version_session,date_creation,email,role,mot_de_passe,langue), UPDATE (nom,actif,version_session,derniere_connexion,email,role,mot_de_passe,langue), DELETE ON frontmail_db.utilisateurs TO 'www-data'@'localhost';
+GRANT SELECT, INSERT, UPDATE ON frontmail_db.evenements_spam TO 'frontmail'@'localhost';
+GRANT SELECT, INSERT, UPDATE ON frontmail_db.file_attente TO 'frontmail'@'localhost';
+GRANT SELECT, INSERT, UPDATE ON frontmail_db.etat_systeme TO 'frontmail'@'localhost';
+GRANT SELECT, INSERT, UPDATE ON frontmail_db.evenements_virus TO 'frontmail'@'localhost';
+GRANT SELECT, INSERT, UPDATE ON frontmail_db.collecte_etat TO 'frontmail'@'localhost';
+GRANT SELECT, INSERT, UPDATE ON frontmail_db.etat_services TO 'frontmail'@'localhost';
+GRANT SELECT, INSERT, UPDATE ON frontmail_db.etat_antivirus TO 'frontmail'@'localhost';
+GRANT SELECT, INSERT, UPDATE ON frontmail_db.evenements_smtp TO 'frontmail'@'localhost';
+GRANT INSERT ON frontmail_db.etat_bayes TO 'spamass-milter'@'localhost';

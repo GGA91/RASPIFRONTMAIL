@@ -1,0 +1,89 @@
+#!/usr/bin/python3 -I
+"""RASPIFRONTMAIL - gestion RBL, phase 2 transactionnelle."""
+import json
+import os
+import sys
+from datetime import datetime
+
+VERSION = "0.2.0"
+os.umask(0o077)
+sys.path.insert(0, "/usr/local/lib/frontmail")
+import rbl_metier as metier
+import rbl_transaction as transaction
+
+LECTURE = ("consulter", "verifier", "simuler", "tester", "rechercher", "etat")
+MUTATIONS = ("initialiser", "appliquer", "activer", "desactiver", "mode", "sauvegarder", "restaurer", "recuperer")
+
+
+def retourner(donnees, code=0):
+    resultat = {
+        "version_moteur": VERSION,
+        "version_metier": metier.VERSION,
+        "version_transaction": transaction.VERSION,
+        "date_collecte": datetime.now().astimezone().isoformat(),
+        **donnees,
+    }
+    print(json.dumps(resultat, ensure_ascii=False, indent=4))
+    return code
+
+
+def principal(arguments):
+    if not arguments or arguments[0] in ("-h", "--help"):
+        return retourner({"commandes": list(LECTURE) + list(MUTATIONS),
+                          "syntaxe": {"tester": "tester [id]", "rechercher": "rechercher IPv4",
+                                      "mode": "mode id observation|protection|desactive",
+                                      "restaurer": "restaurer identifiant_sauvegarde"}})
+    commande, parametres = arguments[0], arguments[1:]
+    if commande not in LECTURE + MUTATIONS:
+        raise ValueError("Commande inconnue")
+    if commande == "etat":
+        if parametres:
+            raise ValueError("Nombre de parametres incorrect")
+        return retourner({**transaction.etat(), "lecture_seule": True})
+    if commande in MUTATIONS:
+        nombre = 2 if commande == "mode" else 1 if commande == "restaurer" else 0
+        if len(parametres) != nombre:
+            raise ValueError("Nombre de parametres incorrect")
+        if commande == "initialiser":
+            resultat = transaction.initialiser()
+        elif commande == "sauvegarder":
+            resultat = transaction.sauvegarder()
+        elif commande == "recuperer":
+            resultat = transaction.recuperer()
+        else:
+            resultat = transaction.modifier(commande, parametres)
+        return retourner({**resultat, "lecture_seule": False})
+    if (commande == "tester" and len(parametres) > 1
+            or commande == "rechercher" and len(parametres) != 1
+            or commande in ("consulter", "verifier", "simuler") and parametres):
+        raise ValueError("Nombre de parametres incorrect")
+    configuration = metier.lire_configuration()
+    fournisseurs = configuration["fournisseurs"]
+    actifs = [f for f in fournisseurs if f["actif"]]
+    if commande == "consulter":
+        return retourner({"configuration": configuration, "nombre_fournisseurs": len(fournisseurs),
+                          "nombre_actifs": len(actifs), "lecture_seule": True})
+    if commande in ("simuler", "verifier"):
+        resultat = metier.simuler(configuration)
+        return retourner(resultat, 0 if commande == "simuler" or resultat["conforme"] else 1)
+    if commande == "tester":
+        selection = actifs if not parametres else [f for f in fournisseurs if f["id"] == parametres[0]]
+        if not selection:
+            raise ValueError("Aucun fournisseur selectionne")
+        resultats = [metier.tester_fournisseur(f) for f in selection]
+        conforme = all(r["conforme"] for r in resultats)
+        return retourner({"conforme": conforme, "fournisseurs": resultats, "lecture_seule": True}, 0 if conforme else 1)
+    if not actifs:
+        raise ValueError("Aucun fournisseur actif pour la recherche")
+    resultat = metier.rechercher(parametres[0], actifs)
+    conforme = all(r["etat"] in ("repertorie", "non_repertorie") for r in resultat)
+    return retourner({"adresse": parametres[0], "conforme": conforme, "fournisseurs": resultat,
+                      "lecture_seule": True}, 0 if conforme else 1)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(principal(sys.argv[1:]))
+    except Exception as erreur:
+        lecture = len(sys.argv) < 2 or sys.argv[1] in LECTURE
+        sys.exit(retourner({"conforme": False, "erreurs": [str(erreur)], "lecture_seule": lecture}, 2))

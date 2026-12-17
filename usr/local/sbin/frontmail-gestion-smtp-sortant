@@ -1,0 +1,1043 @@
+#!/usr/bin/python3 -I
+
+# --------------------------------------------------
+# RASPIFRONTMAIL
+# Moteur de gestion SMTP sortante
+# Version 3.0 - Gestion transactionnelle SMTP
+# --------------------------------------------------
+
+import os
+import sys
+import re
+import json
+import fcntl
+import stat
+import syslog
+import subprocess
+import shutil
+import tempfile
+
+from datetime import datetime
+
+from pathlib import Path
+
+
+os.umask(0o077)
+
+LOCK = "/run/lock/frontmail-postfix.lock"
+
+BACKUPS = Path(
+    "/var/backups/frontmail/smtp-sortant"
+)
+
+FICHIERS_TRANSACTION = (
+    Path("/etc/postfix/main.cf"),
+    Path("/etc/postfix/master.cf"),
+    Path("/etc/postfix/frontmail_sasl_passwd"),
+    Path("/etc/postfix/frontmail_sasl_passwd.db"),
+    Path("/etc/frontmail/smtp-sortant.json")
+)
+
+ETAT = "/usr/local/sbin/frontmail-etat-smtp-sortant"
+
+TAILLE_JSON_MAX = 16384
+
+syslog.openlog(
+    "frontmail-smtp-sortant-admin",
+    syslog.LOG_PID,
+    syslog.LOG_AUTH
+)
+
+
+# --------------------------------------------------
+# Journalisation
+# --------------------------------------------------
+
+def journal(message, priorite=syslog.LOG_INFO):
+
+    syslog.syslog(priorite, message)
+
+
+# --------------------------------------------------
+# Reponse JSON
+# --------------------------------------------------
+
+def repondre(donnees):
+
+    print(
+        json.dumps(
+            donnees,
+            ensure_ascii=False,
+            indent=4
+        )
+    )
+
+
+# --------------------------------------------------
+# Lecture des donnees sur stdin
+# --------------------------------------------------
+
+class ErreurSMTP(ValueError):
+    def __init__(self, code, parametres, message):
+        super().__init__(message)
+        self.code = code
+        self.parametres = parametres
+
+
+def lire_demande():
+
+    contenu = sys.stdin.buffer.read(
+        TAILLE_JSON_MAX + 1
+    )
+
+    if len(contenu) > TAILLE_JSON_MAX:
+
+        raise ErreurSMTP("demande_taille", {}, 
+            "Demande trop volumineuse."
+        )
+
+    try:
+
+        donnees = json.loads(
+            contenu.decode("utf-8")
+        )
+
+    except (ValueError, UnicodeError):
+
+        raise ErreurSMTP("json_invalide", {}, 
+            "Demande JSON invalide."
+        ) from None
+
+    if not isinstance(donnees, dict):
+
+        raise ErreurSMTP("objet_attendu", {}, 
+            "Objet JSON attendu."
+        )
+
+    return donnees
+
+
+# --------------------------------------------------
+# Consultation de la configuration existante
+# --------------------------------------------------
+
+def consulter():
+
+    resultat = subprocess.run(
+        [ETAT],
+        capture_output=True,
+        text=True,
+        timeout=45,
+        check=False,
+        cwd="/",
+        env={
+            "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+            "LC_ALL": "C"
+        }
+    )
+
+    if resultat.returncode != 0:
+
+        raise RuntimeError(
+            "Consultation SMTP impossible."
+        )
+
+    donnees = json.loads(resultat.stdout)
+
+    if (
+        not isinstance(donnees, dict)
+        or "erreur" in donnees
+    ):
+
+        raise RuntimeError(
+            "Configuration SMTP inattendue."
+        )
+
+    return donnees
+
+
+# --------------------------------------------------
+# Validation des chaines
+# --------------------------------------------------
+
+def chaine(
+    donnees,
+    cle,
+    maximum,
+    obligatoire=True,
+    conserver_espaces=False
+):
+
+    valeur = donnees.get(cle, "")
+
+    if not isinstance(valeur, str):
+
+        raise ErreurSMTP("type", {"champ": cle}, 
+            "Type invalide : " + cle
+        )
+
+    if not conserver_espaces:
+
+        valeur = valeur.strip()
+
+    if len(valeur) > maximum:
+
+        raise ErreurSMTP("longueur", {"champ": cle}, 
+            "Longueur excessive : " + cle
+        )
+
+    if any(
+        ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF
+        for c in valeur
+    ):
+
+        raise ErreurSMTP("caracteres", {"champ": cle}, 
+            "Caracteres interdits : " + cle
+        )
+
+    if obligatoire and not valeur:
+
+        raise ErreurSMTP("obligatoire", {"champ": cle}, 
+            "Parametre obligatoire : " + cle
+        )
+
+    return valeur
+
+
+# --------------------------------------------------
+# Validation du nom de serveur
+# --------------------------------------------------
+
+def serveur_valide(serveur):
+
+    if len(serveur) > 253:
+
+        return False
+
+    etiquettes = serveur.split(".")
+
+    return all(
+        re.fullmatch(
+            r"[a-zA-Z0-9]"
+            r"(?:[a-zA-Z0-9-]{0,61}"
+            r"[a-zA-Z0-9])?",
+            etiquette
+        )
+        for etiquette in etiquettes
+    )
+
+
+# --------------------------------------------------
+# Validation des adresses electroniques
+# --------------------------------------------------
+
+def adresse_valide(adresse):
+
+    if len(adresse) > 254:
+
+        return False
+
+    if adresse.count("@") != 1:
+
+        return False
+
+    local, domaine = adresse.rsplit("@", 1)
+
+    if not 1 <= len(local) <= 64:
+
+        return False
+
+    if (
+        local.startswith(".")
+        or local.endswith(".")
+        or ".." in local
+    ):
+
+        return False
+
+    if not re.fullmatch(
+        r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+",
+        local
+    ):
+
+        return False
+
+    return (
+        "." in domaine
+        and serveur_valide(domaine)
+    )
+
+
+# --------------------------------------------------
+# Validation complete de la demande
+# --------------------------------------------------
+
+def valider(donnees, actuelle):
+
+    champs = {
+        "serveur",
+        "port",
+        "chiffrement",
+        "authentification",
+        "identifiant",
+        "mot_de_passe",
+        "adresse_expediteur",
+        "nom_expediteur",
+        "destinataire_notifications"
+    }
+
+    if set(donnees) - champs:
+
+        raise ErreurSMTP("json_parametre", {}, 
+            "Parametre JSON non autorise."
+        )
+
+    serveur = chaine(
+        donnees, "serveur", 253
+    ).lower()
+
+    if not serveur_valide(serveur):
+
+        raise ErreurSMTP("serveur_invalide", {}, 
+            "Nom de serveur SMTP invalide."
+        )
+
+    port = donnees.get("port")
+
+    if (
+        type(port) is not int
+        or not 1 <= port <= 65535
+    ):
+
+        raise ErreurSMTP("port_invalide", {}, 
+            "Port SMTP invalide."
+        )
+
+    chiffrement = chaine(
+        donnees, "chiffrement", 16
+    )
+
+    if chiffrement not in (
+        "aucun",
+        "starttls",
+        "tls"
+    ):
+
+        raise ErreurSMTP("chiffrement_invalide", {}, 
+            "Mode de chiffrement invalide."
+        )
+
+    authentification = donnees.get(
+        "authentification"
+    )
+
+    if type(authentification) is not bool:
+
+        raise ErreurSMTP("auth_invalide", {}, 
+            "Authentification invalide."
+        )
+
+    if (
+        authentification
+        and chiffrement == "aucun"
+    ):
+
+        raise ErreurSMTP("auth_sans_tls", {}, 
+            "Authentification sans chiffrement interdite."
+        )
+
+    identifiant = chaine(
+        donnees,
+        "identifiant",
+        254,
+        obligatoire=False
+    )
+
+    secret = chaine(
+        donnees,
+        "mot_de_passe",
+        1024,
+        obligatoire=False,
+        conserver_espaces=True
+    )
+
+    if authentification:
+
+        if not identifiant:
+
+            raise ErreurSMTP("identifiant_requis", {}, 
+                "Identifiant SMTP obligatoire."
+            )
+
+        if (
+            ":" in identifiant
+            or any(c.isspace() for c in identifiant)
+        ):
+
+            raise ErreurSMTP("identifiant_invalide", {}, 
+                "Identifiant SMTP invalide."
+            )
+
+        if secret and (
+            secret != secret.strip()
+        ):
+
+            raise ErreurSMTP("secret_espaces", {}, 
+                "Espaces en debut ou fin "
+                "de mot de passe non supportes."
+            )
+
+        if not secret:
+
+            conservation_possible = (
+                actuelle.get("authentification")
+                and actuelle.get(
+                    "mot_de_passe_configure"
+                )
+                and actuelle.get(
+                    "fichiers_securises"
+                )
+                and actuelle.get("serveur") == serveur
+                and actuelle.get("port") == port
+                and actuelle.get(
+                    "identifiant"
+                ) == identifiant
+                and actuelle.get(
+                    "chiffrement"
+                ) == chiffrement
+            )
+
+            if not conservation_possible:
+
+                raise ErreurSMTP("secret_requis", {}, 
+                    "Nouveau mot de passe SMTP obligatoire."
+                )
+
+    else:
+
+        if identifiant or secret:
+
+            raise ErreurSMTP("auth_incompatible", {}, 
+                "Identifiants incompatibles avec "
+                "une authentification desactivee."
+            )
+
+    expediteur = chaine(
+        donnees,
+        "adresse_expediteur",
+        254
+    )
+
+    if not adresse_valide(expediteur):
+
+        raise ErreurSMTP("expediteur_invalide", {}, 
+            "Adresse expediteur invalide."
+        )
+
+    nom = chaine(
+        donnees,
+        "nom_expediteur",
+        128
+    )
+
+    destinataire = chaine(
+        donnees,
+        "destinataire_notifications",
+        254
+    )
+
+    if not adresse_valide(destinataire):
+
+        raise ErreurSMTP("destinataire_invalide", {}, 
+            "Destinataire des notifications invalide."
+        )
+
+    return {
+        "serveur": serveur,
+        "port": port,
+        "relayhost": f"[{serveur}]:{port}",
+        "chiffrement": chiffrement,
+        "authentification": authentification,
+        "identifiant": identifiant,
+        "mot_de_passe": secret,
+        "adresse_expediteur": expediteur,
+        "nom_expediteur": nom,
+        "destinataire_notifications": destinataire
+    }
+
+
+# --------------------------------------------------
+# Simulation
+# --------------------------------------------------
+
+def simuler(parametres, actuelle):
+
+    application = actuelle.get(
+        "application", {}
+    )
+
+    modifications = []
+
+    for cle in (
+        "serveur",
+        "port",
+        "chiffrement",
+        "authentification",
+        "identifiant"
+    ):
+
+        if parametres[cle] != actuelle.get(cle):
+
+            modifications.append(cle)
+
+    for cle in (
+        "adresse_expediteur",
+        "nom_expediteur",
+        "destinataire_notifications"
+    ):
+
+        if parametres[cle] != application.get(cle):
+
+            modifications.append(cle)
+
+    if parametres["mot_de_passe"]:
+
+        modifications.append("mot_de_passe")
+
+        gestion_secret = "remplacement"
+
+    elif parametres["authentification"]:
+
+        gestion_secret = "conservation"
+
+    else:
+
+        gestion_secret = "aucun"
+
+    niveau_attendu = "none" if parametres["chiffrement"] == "aucun" else "secure"
+    if actuelle.get("niveau_tls") != niveau_attendu:
+        modifications.append("niveau_tls")
+
+    if not actuelle.get("actif"):
+
+        modifications.append("activation")
+
+    # Ne jamais retourner le mot de passe.
+
+    configuration = {
+        cle: valeur
+        for cle, valeur in parametres.items()
+        if cle != "mot_de_passe"
+    }
+
+    journal(
+        "Simulation SMTP sortante validee"
+        + " - modifications : "
+        + str(len(modifications))
+    )
+
+    return {
+        "ok": True,
+        "action": "simuler",
+        "message": "Simulation validee.", "code_message": "simulation_ok",
+        "modification_necessaire": bool(
+            modifications
+        ),
+        "modifications": modifications,
+        "gestion_mot_de_passe": gestion_secret,
+        "configuration": configuration,
+        "configuration_modifiee": False
+    }
+
+# --------------------------------------------------
+# Verification des fichiers de transaction
+# --------------------------------------------------
+
+def verifier_fichier(fichier):
+
+    infos = fichier.lstat()
+
+    if not stat.S_ISREG(infos.st_mode):
+
+        raise RuntimeError(
+            "Fichier de configuration non regulier."
+        )
+
+    if (
+        infos.st_uid != 0
+        or infos.st_mode & 0o022
+    ):
+
+        raise RuntimeError(
+            "Fichier de configuration non securise."
+        )
+
+    if fichier.name.startswith(
+        "frontmail_sasl_passwd"
+    ):
+
+        if stat.S_IMODE(infos.st_mode) != 0o600:
+
+            raise RuntimeError(
+                "Permissions SASL incorrectes."
+            )
+
+    return infos
+
+
+# --------------------------------------------------
+# Synchronisation d'un repertoire
+# --------------------------------------------------
+
+def synchroniser_repertoire(repertoire):
+
+    fd = os.open(
+        repertoire,
+        os.O_RDONLY | os.O_DIRECTORY
+    )
+
+    try:
+
+        os.fsync(fd)
+
+    finally:
+
+        os.close(fd)
+
+
+# --------------------------------------------------
+# Copie atomique d'un fichier
+# --------------------------------------------------
+
+def copier_atomique(source, destination):
+
+    infos = verifier_fichier(source)
+
+    fd, temporaire = tempfile.mkstemp(
+        prefix=".frontmail-smtp-",
+        dir=destination.parent
+    )
+
+    try:
+
+        with os.fdopen(fd, "wb") as sortie:
+
+            with source.open("rb") as entree:
+
+                shutil.copyfileobj(
+                    entree,
+                    sortie
+                )
+
+            os.fchown(
+                sortie.fileno(),
+                infos.st_uid,
+                infos.st_gid
+            )
+
+            os.fchmod(
+                sortie.fileno(),
+                stat.S_IMODE(infos.st_mode)
+            )
+
+            sortie.flush()
+
+            os.fsync(sortie.fileno())
+
+        os.replace(
+            temporaire,
+            destination
+        )
+
+        synchroniser_repertoire(
+            destination.parent
+        )
+
+    finally:
+
+        if os.path.exists(temporaire):
+
+            os.unlink(temporaire)
+
+
+# --------------------------------------------------
+# Creation d'une sauvegarde transactionnelle
+# --------------------------------------------------
+
+def sauvegarder():
+
+    infos = BACKUPS.lstat()
+
+    if (
+        not stat.S_ISDIR(infos.st_mode)
+        or infos.st_uid != 0
+        or stat.S_IMODE(infos.st_mode) != 0o700
+    ):
+
+        raise RuntimeError(
+            "Repertoire de sauvegarde non securise."
+        )
+
+    # Verification prealable de tous les fichiers.
+
+    for fichier in FICHIERS_TRANSACTION:
+
+        verifier_fichier(fichier)
+
+    sauvegarde = Path(
+        tempfile.mkdtemp(
+            prefix=datetime.now().strftime(
+                "%Y%m%d-%H%M%S-"
+            ),
+            dir=BACKUPS
+        )
+    )
+
+    try:
+
+        for fichier in FICHIERS_TRANSACTION:
+
+            copier_atomique(
+                fichier,
+                sauvegarde / fichier.name
+            )
+
+        synchroniser_repertoire(
+            sauvegarde
+        )
+
+        synchroniser_repertoire(
+            BACKUPS
+        )
+
+    except Exception:
+
+        shutil.rmtree(sauvegarde)
+
+        raise
+
+    journal(
+        "Sauvegarde SMTP : "
+        + str(sauvegarde)
+    )
+
+    return sauvegarde
+
+
+# --------------------------------------------------
+# Restauration transactionnelle immediate
+# --------------------------------------------------
+
+def restaurer_transaction(sauvegarde):
+
+    # Cette fonction doit uniquement etre appelee
+    # sous le verrou commun Postfix, pendant
+    # la transaction ayant cree la sauvegarde.
+
+    for fichier in FICHIERS_TRANSACTION:
+
+        verifier_fichier(
+            sauvegarde / fichier.name
+        )
+
+    for fichier in FICHIERS_TRANSACTION:
+
+        copier_atomique(
+            sauvegarde / fichier.name,
+            fichier
+        )
+
+    journal(
+        "Fichiers SMTP restaures.",
+        syslog.LOG_WARNING
+    )
+
+# --------------------------------------------------
+# Modification transactionnelle
+# --------------------------------------------------
+
+POSTCONF = "/usr/sbin/postconf"
+POSTMAP = "/usr/sbin/postmap"
+POSTFIX = "/usr/sbin/postfix"
+SASL = FICHIERS_TRANSACTION[2]
+SASL_DB = FICHIERS_TRANSACTION[3]
+CONFIG = FICHIERS_TRANSACTION[4]
+CHAMPS_APPLICATION = (
+    "adresse_expediteur", "nom_expediteur", "destinataire_notifications"
+)
+
+
+def commande(*args, timeout=60):
+    resultat = subprocess.run(
+        args, stdin=subprocess.DEVNULL, capture_output=True,
+        timeout=timeout, check=False, cwd="/",
+        env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+    )
+    if resultat.returncode != 0:
+        # Ne jamais reproduire les sorties potentiellement sensibles.
+        raise RuntimeError("Echec commande systeme.")
+    return resultat.stdout
+
+
+def ecrire_atomique(destination, contenu):
+    infos = verifier_fichier(destination)
+    fd, temporaire = tempfile.mkstemp(
+        prefix=".frontmail-smtp-", dir=destination.parent
+    )
+    try:
+        with os.fdopen(fd, "wb") as sortie:
+            os.fchown(sortie.fileno(), infos.st_uid, infos.st_gid)
+            os.fchmod(sortie.fileno(), stat.S_IMODE(infos.st_mode))
+            sortie.write(contenu)
+            sortie.flush()
+            os.fsync(sortie.fileno())
+        os.replace(temporaire, destination)
+        synchroniser_repertoire(destination.parent)
+    finally:
+        if os.path.exists(temporaire):
+            os.unlink(temporaire)
+
+
+def modifier_sasl(parametres):
+    # Conserver la paire source/base existante si le secret est inchange.
+    if parametres["authentification"] and not parametres["mot_de_passe"]:
+        return
+    contenu = b""
+    if parametres["authentification"]:
+        contenu = (
+            parametres["relayhost"] + " " + parametres["identifiant"]
+            + ":" + parametres["mot_de_passe"] + "\n"
+        ).encode("utf-8")
+    # Construire la base a part, dans un repertoire prive du meme volume.
+    with tempfile.TemporaryDirectory(prefix=".frontmail-sasl-", dir=SASL.parent) as dossier:
+        source = Path(dossier) / SASL.name
+        source.write_bytes(contenu)
+        source.chmod(0o600)
+        commande(POSTMAP, "hash:" + str(source))
+        base = Path(str(source) + ".db")
+        base.chmod(0o600)
+        if parametres["authentification"]:
+            attendu = (parametres["identifiant"] + ":" + parametres["mot_de_passe"]).encode("utf-8")
+            if commande(POSTMAP, "-q", parametres["relayhost"], "hash:" + str(source)).rstrip(b"\n") != attendu:
+                raise RuntimeError("Verification SASL impossible.")
+        copier_atomique(source, SASL)
+        copier_atomique(base, SASL_DB)
+
+
+def modifier_postfix(parametres):
+    mode = parametres["chiffrement"]
+    options = {
+        "smtp_tls_security_level": "none" if mode == "aucun" else "secure",
+        "smtp_tls_wrappermode": "yes" if mode == "tls" else "no",
+        "smtp_sasl_auth_enable": "yes" if parametres["authentification"] else "no",
+        "smtp_sasl_password_maps": "hash:" + str(SASL),
+        "smtp_sasl_security_options": "noanonymous",
+        "smtp_sasl_tls_security_options": "noanonymous",
+        "smtp_tls_CAfile": "/etc/ssl/certs/ca-certificates.crt"
+    }
+    for cle, valeur in options.items():
+        commande(POSTCONF, "-P", "-e", "frontmail-out/unix/" + cle + "=" + valeur)
+    commande(POSTCONF, "-e", "default_transport = frontmail-out", "relayhost = " + parametres["relayhost"])
+
+
+def verifier_configuration(parametres):
+    actuelle = consulter()
+    if not actuelle.get("actif"):
+        raise RuntimeError("Routage SMTP non confirme.")
+    for cle in ("serveur", "port", "chiffrement", "authentification", "identifiant"):
+        if actuelle.get(cle) != parametres[cle]:
+            raise RuntimeError("Parametre SMTP non confirme.")
+    niveau = "none" if parametres["chiffrement"] == "aucun" else "secure"
+    if actuelle.get("niveau_tls") != niveau:
+        raise RuntimeError("Niveau TLS non confirme.")
+    if not actuelle.get("fichiers_securises"):
+        raise RuntimeError("Permissions SASL non confirmees.")
+    if actuelle.get("mot_de_passe_configure") != parametres["authentification"]:
+        raise RuntimeError("Etat SASL non confirme.")
+    for cle in CHAMPS_APPLICATION:
+        if actuelle.get("application", {}).get(cle) != parametres[cle]:
+            raise RuntimeError("Parametre applicatif non confirme.")
+
+
+def modifier(parametres, actuelle):
+    plan = simuler(parametres, actuelle)
+    changements = plan["modifications"]
+    if not changements:
+        return {**plan, "action": "modifier", "message": "Aucun changement necessaire.", "code_message": "aucun_changement", "postfix_recharge": False}
+    technique = any(cle not in CHAMPS_APPLICATION for cle in changements)
+    application = any(cle in CHAMPS_APPLICATION for cle in changements)
+    if technique:
+        commande(POSTFIX, "check")
+        commande("/usr/bin/systemctl", "is-active", "--quiet", "postfix")
+    sauvegarde = sauvegarder()
+    recharge_demande = False
+    try:
+        if technique:
+            modifier_sasl(parametres)
+            modifier_postfix(parametres)
+        if application:
+            contenu = json.dumps({cle: parametres[cle] for cle in CHAMPS_APPLICATION}, ensure_ascii=False, indent=4) + "\n"
+            ecrire_atomique(CONFIG, contenu.encode("utf-8"))
+        verifier_configuration(parametres)
+        if technique:
+            commande(POSTFIX, "check")
+            recharge_demande = True
+            commande(POSTFIX, "reload")
+            commande("/usr/bin/systemctl", "is-active", "--quiet", "postfix")
+    except Exception:
+        journal("Echec modification SMTP; restauration demandee.", syslog.LOG_ERR)
+        try:
+            if technique:
+                restaurer_transaction(sauvegarde)
+                commande(POSTFIX, "check")
+                if recharge_demande:
+                    commande(POSTFIX, "reload")
+                    commande("/usr/bin/systemctl", "is-active", "--quiet", "postfix")
+            elif application:
+                copier_atomique(sauvegarde / CONFIG.name, CONFIG)
+            fichiers = FICHIERS_TRANSACTION if technique else (CONFIG,)
+            for fichier in fichiers:
+                if fichier.read_bytes() != (sauvegarde / fichier.name).read_bytes():
+                    raise RuntimeError("Restauration non confirmee.")
+        except Exception:
+            journal("ECHEC RESTAURATION SMTP : " + str(sauvegarde), syslog.LOG_CRIT)
+            raise ErreurSMTP("restauration_echec", {}, "Restauration non confirmee. Intervention administrateur necessaire.") from None
+        journal("Configuration precedente restauree.", syslog.LOG_WARNING)
+        raise ErreurSMTP("restauration_ok", {}, "Modification annulee. Configuration precedente restauree.") from None
+    journal("Modification SMTP validee - champs : " + ", ".join(changements))
+    return {**plan, "action": "modifier", "message": "Configuration enregistree.", "code_message": "configuration_ok",
+            "configuration_modifiee": True, "sauvegarde": str(sauvegarde),
+            "postfix_recharge": technique}
+
+
+# --------------------------------------------------
+# Programme principal
+# --------------------------------------------------
+
+def main():
+
+    if os.geteuid() != 0:
+
+        raise PermissionError(
+            "Execution root obligatoire."
+        )
+
+    if len(sys.argv) != 2:
+
+        raise ErreurSMTP("action_attendue", {}, 
+            "Une seule action attendue."
+        )
+
+    action = sys.argv[1]
+
+    if action not in (
+            "simuler",
+            "sauvegarder",
+            "modifier"
+        ):
+        raise ErreurSMTP("action_interdite", {}, 
+            "Action non autorisee."
+        )
+
+    donnees = lire_demande()
+
+    fd = os.open(
+        LOCK,
+        os.O_CREAT
+        | os.O_RDWR
+        | os.O_NOFOLLOW
+        | os.O_NONBLOCK,
+        0o600
+    )
+
+    with os.fdopen(fd, "r+") as verrou:
+
+        infos = os.fstat(verrou.fileno())
+
+        if (
+            not stat.S_ISREG(infos.st_mode)
+            or infos.st_uid != 0
+            or infos.st_mode & 0o022
+        ):
+
+            raise RuntimeError(
+                "Fichier de verrouillage non securise."
+            )
+
+        try:
+
+            fcntl.flock(
+                verrou,
+                fcntl.LOCK_EX | fcntl.LOCK_NB
+            )
+
+        except BlockingIOError:
+
+            raise ErreurSMTP("postfix_occupe", {}, 
+                "Une autre operation Postfix "
+                "est actuellement en cours."
+            ) from None
+
+        actuelle = consulter()
+
+        parametres = valider(
+            donnees,
+            actuelle
+        )
+
+        if action == "simuler":
+            repondre(simuler(parametres, actuelle))
+        elif action == "sauvegarder":
+            sauvegarde = sauvegarder()
+            repondre({
+                "ok": True,
+                "action": "sauvegarder",
+                "message": "Sauvegarde creee.", "code_message": "sauvegarde_ok",
+                "sauvegarde": str(sauvegarde),
+                "nombre_fichiers": len(FICHIERS_TRANSACTION),
+                "configuration_modifiee": False
+            })
+        elif action == "modifier":
+            repondre(modifier(parametres, actuelle))
+
+
+# --------------------------------------------------
+# Point d'entree
+# --------------------------------------------------
+
+if __name__ == "__main__":
+
+    try:
+
+        main()
+
+    except ValueError as erreur:
+
+        journal(
+            "Demande SMTP refusee.",
+            syslog.LOG_WARNING
+        )
+
+        repondre({
+            "ok": False,
+            "erreur": str(erreur),
+            "code_erreur": erreur.code if isinstance(erreur, ErreurSMTP) else "interne",
+            "parametres_erreur": erreur.parametres if isinstance(erreur, ErreurSMTP) else {}
+        })
+
+        sys.exit(1)
+
+    except Exception:
+
+        journal(
+            "Erreur interne moteur SMTP sortant.",
+            syslog.LOG_ERR
+        )
+
+        repondre({
+            "ok": False,
+            "erreur": "Erreur interne SMTP sortante.",
+            "code_erreur": "interne"
+        })
+
+        sys.exit(1)

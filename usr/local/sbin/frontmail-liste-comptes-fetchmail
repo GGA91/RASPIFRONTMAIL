@@ -1,0 +1,425 @@
+#!/usr/bin/python3
+
+import ast
+import json
+import subprocess
+
+from datetime import datetime
+
+
+# --------------------------------------------------
+# Configuration
+# --------------------------------------------------
+
+CONFIGURATION = "/etc/frontmail/fetchmail/fetchmailrc"
+
+HOME_FETCHMAIL = "/var/lib/fetchmail"
+
+
+# --------------------------------------------------
+# Lecture securisee des donnees AST
+# --------------------------------------------------
+
+def lire_valeur(noeud):
+
+    if isinstance(noeud, ast.Constant):
+
+        if type(noeud.value) in (
+            str, int, float, bool, type(None)
+        ):
+
+            return noeud.value
+
+    elif isinstance(noeud, ast.Name):
+
+        valeurs = {
+            "TRUE": True,
+            "FALSE": False
+        }
+
+        if noeud.id in valeurs:
+
+            return valeurs[noeud.id]
+
+    elif isinstance(noeud, ast.List):
+
+        return [
+            lire_valeur(element)
+            for element in noeud.elts
+        ]
+
+    elif isinstance(noeud, ast.Tuple):
+
+        return tuple(
+            lire_valeur(element)
+            for element in noeud.elts
+        )
+
+    elif isinstance(noeud, ast.Dict):
+
+        return {
+            lire_valeur(cle): lire_valeur(valeur)
+
+            for cle, valeur in zip(
+                noeud.keys,
+                noeud.values
+            )
+        }
+
+    elif isinstance(noeud, ast.UnaryOp):
+
+        if isinstance(noeud.op, ast.USub):
+
+            valeur = lire_valeur(noeud.operand)
+
+            if type(valeur) in (int, float):
+
+                return -valeur
+
+    raise ValueError(
+        "Type de donnees Fetchmail non autorise."
+    )
+
+
+# --------------------------------------------------
+# Recuperation de la configuration native
+# --------------------------------------------------
+
+def lire_configuration():
+
+    resultat = subprocess.run(
+
+        [
+            "/usr/bin/sudo",
+            "-n",
+            "-u", "fetchmail",
+            "/usr/bin/env",
+            "HOME=" + HOME_FETCHMAIL,
+            "/usr/bin/fetchmail",
+            "--fetchmailrc",
+            CONFIGURATION,
+            "--configdump"
+        ],
+
+        capture_output=True,
+
+        text=True,
+
+        timeout=15,
+
+        check=False,
+
+        cwd=HOME_FETCHMAIL,
+
+        env={
+            "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+            "LC_ALL": "C"
+        }
+    )
+
+    if resultat.returncode != 0:
+
+        raise RuntimeError(
+            "Lecture de la configuration impossible."
+        )
+
+    arbre = ast.parse(resultat.stdout)
+
+    for instruction in arbre.body:
+
+        if isinstance(instruction, ast.Assign):
+
+            for cible in instruction.targets:
+
+                if (
+                    isinstance(cible, ast.Name)
+
+                    and cible.id == "fetchmailrc"
+                ):
+
+                    configuration = lire_valeur(
+                        instruction.value
+                    )
+
+                    if not isinstance(
+                        configuration, dict
+                    ):
+
+                        raise ValueError(
+                            "Configuration invalide."
+                        )
+
+                    return configuration
+
+    raise ValueError(
+        "Configuration Fetchmail non trouvee."
+    )
+
+
+# --------------------------------------------------
+# Conversion des valeurs
+# --------------------------------------------------
+
+def texte(valeur):
+
+    if isinstance(valeur, str):
+
+        return valeur
+
+    return ""
+
+
+def booleen(valeur):
+
+    return valeur is True
+
+
+def liste_textes(valeurs):
+
+    if not isinstance(valeurs, list):
+
+        raise ValueError("Liste invalide.")
+
+    resultat = []
+
+    for valeur in valeurs:
+
+        if not isinstance(valeur, str):
+
+            raise ValueError(
+                "Format de liste non pris en charge."
+            )
+
+        resultat.append(valeur)
+
+    return resultat
+
+
+# --------------------------------------------------
+# Lecture des destinataires locaux
+# --------------------------------------------------
+
+def destinataires_locaux(valeurs):
+
+    if not isinstance(valeurs, list):
+
+        raise ValueError(
+            "Liste des destinataires invalide."
+        )
+
+    resultat = []
+
+    for valeur in valeurs:
+
+        if isinstance(valeur, str):
+
+            resultat.append(valeur)
+
+        elif (
+            isinstance(valeur, tuple)
+
+            and len(valeur) == 2
+
+            and all(
+                isinstance(element, str)
+                for element in valeur
+            )
+        ):
+
+            resultat.append({
+                "source": valeur[0],
+                "destination": valeur[1]
+            })
+
+        else:
+
+            raise ValueError(
+                "Format de destinataire non pris en charge."
+            )
+
+    return resultat
+
+
+# --------------------------------------------------
+# Extraction des comptes autorises
+# --------------------------------------------------
+
+def extraire_comptes(configuration):
+
+    comptes = []
+
+    serveurs = configuration.get("servers", [])
+
+    for index_serveur, serveur in enumerate(serveurs):
+
+        for index_utilisateur, utilisateur in enumerate(
+            serveur.get("users", [])
+        ):
+
+            compte = {
+
+                "index_serveur":
+                    index_serveur,
+
+                "index_utilisateur":
+                    index_utilisateur,
+
+                "pollname":
+                    texte(serveur.get("pollname")),
+
+                "serveur":
+                    texte(serveur.get("via"))
+
+                    or texte(
+                        serveur.get("pollname")
+                    ),
+
+                "actif":
+                    booleen(
+                        serveur.get("active")
+                    ),
+
+                "protocole":
+                    texte(
+                        serveur.get("protocol")
+                    ),
+
+                "service":
+                    serveur.get("service"),
+
+                "timeout":
+                    serveur.get("timeout"),
+
+                "uidl":
+                    booleen(
+                        serveur.get("uidl")
+                    ),
+
+                "identifiant":
+                    texte(
+                        utilisateur.get("remote")
+                    ),
+
+                "mot_de_passe_configure":
+                    bool(
+                        utilisateur.get("password")
+                    ),
+
+                "destinataires":
+                    destinataires_locaux(
+                        utilisateur.get(
+                            "localnames", []
+                        )
+                    ),
+
+                "conserver_messages":
+                    booleen(
+                        utilisateur.get("keep")
+                    ),
+
+                "recuperer_tous_messages":
+                    booleen(
+                        utilisateur.get("fetchall")
+                    ),
+
+                "ssl":
+                    booleen(
+                        utilisateur.get("ssl")
+                    ),
+
+                "verification_certificat":
+                    booleen(
+                        utilisateur.get("sslcertck")
+                    ),
+
+                "fichier_certificats":
+                    texte(
+                        utilisateur.get("sslcertfile")
+                    ),
+
+                "serveurs_smtp":
+                    liste_textes(
+                        utilisateur.get(
+                            "smtphunt", []
+                        )
+                    )
+            }
+
+            comptes.append(compte)
+
+    return comptes
+
+
+# --------------------------------------------------
+# Collecte
+# --------------------------------------------------
+
+def collecter():
+
+    configuration = lire_configuration()
+
+    comptes = extraire_comptes(configuration)
+
+    nombre_actifs = sum(
+        1 for compte in comptes
+        if compte["actif"]
+    )
+
+    return {
+
+        "date_collecte":
+            datetime.now().astimezone().isoformat(),
+
+        "nombre_comptes":
+            len(comptes),
+
+        "nombre_actifs":
+            nombre_actifs,
+
+        "nombre_inactifs":
+            len(comptes) - nombre_actifs,
+
+        "comptes":
+            comptes
+    }
+
+
+# --------------------------------------------------
+# Programme principal
+# --------------------------------------------------
+
+if __name__ == "__main__":
+
+    try:
+
+        print(
+
+            json.dumps(
+
+                collecter(),
+
+                ensure_ascii=False,
+
+                indent=4
+            )
+        )
+
+    except Exception:
+
+        # Ne jamais afficher une exception brute :
+        # elle pourrait contenir des donnees confidentielles.
+
+        print(
+
+            json.dumps(
+
+                {
+                    "erreur":
+                        "Impossible de lire la configuration Fetchmail."
+                },
+
+                ensure_ascii=False
+            )
+        )
+
+        raise SystemExit(1)

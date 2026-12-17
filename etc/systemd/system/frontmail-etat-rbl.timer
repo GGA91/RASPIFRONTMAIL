@@ -1,0 +1,11 @@
+[Unit]
+Description=RASPIFRONTMAIL - Actualisation de l'etat RBL
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=frontmail-etat-rbl.service
+
+[Install]
+WantedBy=timers.target

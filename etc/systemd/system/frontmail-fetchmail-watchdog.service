@@ -1,0 +1,8 @@
+[Unit]
+Description=RASPIFRONTMAIL - Surveillance de Fetchmail
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/sbin/frontmail-fetchmail-watchdog
+TimeoutStartSec=180s

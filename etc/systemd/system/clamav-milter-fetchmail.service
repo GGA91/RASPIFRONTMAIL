@@ -1,0 +1,32 @@
+[Unit]
+Description=RASPIFRONTMAIL - Milter antivirus Fetchmail
+Requires=clamav-daemon.service
+BindsTo=clamav-daemon.service
+After=clamav-daemon.service
+PartOf=clamav-daemon.service
+
+[Service]
+Type=simple
+
+User=clamav
+Group=clamav
+SupplementaryGroups=postfix
+UMask=0007
+
+ExecStartPre=/usr/bin/rm -f /var/spool/postfix/clamav-fetchmail/clamav-milter.ctl
+
+ExecStart=/usr/sbin/clamav-milter --config-file=/etc/clamav/clamav-milter-fetchmail.conf
+
+ExecStartPost=/bin/sh -c 'for i in $(seq 1 50); do if test -S /var/spool/postfix/clamav-fetchmail/clamav-milter.ctl; then exit 0; fi; sleep 0.1; done; exit 1'
+
+ExecStopPost=/usr/bin/rm -f /var/spool/postfix/clamav-fetchmail/clamav-milter.ctl
+
+Restart=on-failure
+RestartSec=5s
+
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+

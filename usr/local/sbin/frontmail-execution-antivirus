@@ -1,0 +1,325 @@
+#!/usr/bin/python3 -I
+
+# ============================================================
+# RASPIFRONTMAIL
+# Execution independante des modifications antivirus
+# ============================================================
+
+import os
+import re
+import sys
+import uuid
+import syslog
+import subprocess
+
+
+
+def coder_erreur(erreur, code, secondes=None):
+    erreur.code_frontmail = code
+    erreur.secondes_frontmail = secondes
+    return erreur
+
+
+os.umask(0o077)
+
+SCRIPT = "/usr/local/sbin/frontmail-parametres-antivirus"
+
+SYSTEMD_RUN = "/usr/bin/systemd-run"
+
+LIMITES = (
+    (110, 250),
+    (110, 800),
+    (1, 8),
+    (10, 30),
+    (1000, 20000),
+    (30, 180)
+)
+
+ENVIRONNEMENT = {
+    "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+    "LANG": "C",
+    "LC_ALL": "C"
+}
+
+syslog.openlog(
+    "frontmail-antivirus-execution",
+    syslog.LOG_PID,
+    syslog.LOG_AUTH
+)
+
+
+# ============================================================
+# Journalisation
+# ============================================================
+
+def journal(message, priorite=syslog.LOG_INFO):
+
+    syslog.syslog(priorite, message)
+
+
+# ============================================================
+# Validation des arguments
+# ============================================================
+
+def valider_arguments():
+
+    if len(sys.argv) < 2:
+
+        raise coder_erreur(ValueError("Action manquante."), "action_invalide")
+
+    action = sys.argv[1]
+
+    empreinte = None
+
+    if action == "modifier":
+
+        if len(sys.argv) != 8:
+
+            raise coder_erreur(ValueError(
+                "Six parametres attendus."
+            ), "parametres_invalides")
+
+        arguments = sys.argv[2:]
+
+    elif action == "modifier_si_identique":
+
+        if len(sys.argv) != 9:
+
+            raise coder_erreur(ValueError(
+                "Une empreinte et six parametres attendus."
+            ), "parametres_invalides")
+
+        empreinte = sys.argv[2]
+
+        if not re.fullmatch(
+            r"[a-f0-9]{64}", empreinte
+        ):
+
+            raise coder_erreur(ValueError(
+                "Empreinte SHA-256 invalide."
+            ), "empreinte_invalide")
+
+        arguments = sys.argv[3:]
+
+    else:
+
+        raise coder_erreur(ValueError("Action non autorisee."), "action_invalide")
+
+    valeurs = []
+
+    for argument, limites in zip(
+        arguments, LIMITES
+    ):
+
+        if not re.fullmatch(
+            r"[0-9]{1,6}", argument
+        ):
+
+            raise coder_erreur(ValueError("Argument invalide."), "parametres_invalides")
+
+        valeur = int(argument)
+
+        minimum, maximum = limites
+
+        if not minimum <= valeur <= maximum:
+
+            raise coder_erreur(ValueError(
+                "Argument hors limites."
+            ), "parametres_invalides")
+
+        valeurs.append(str(valeur))
+
+    if int(valeurs[1]) < int(valeurs[0]):
+
+        raise coder_erreur(ValueError(
+            "Tailles d'analyse incoherentes."
+        ), "limites_incoherentes")
+
+    if empreinte is not None:
+
+        return [
+            action,
+            empreinte,
+            *valeurs
+        ]
+
+    return [
+        action,
+        *valeurs
+    ]
+
+
+# ============================================================
+# Execution dans une unite systemd independante
+# ============================================================
+
+def executer(arguments):
+
+    unite = (
+        "frontmail-antivirus-"
+        + uuid.uuid4().hex
+    )
+
+    journal(
+        "Lancement unite : "
+        + unite
+        + " - arguments : "
+        + " ".join(arguments)
+    )
+
+    resultat = subprocess.run(
+
+        [
+            SYSTEMD_RUN,
+
+            "--unit=" + unite,
+
+            "--wait",
+
+            "--collect",
+
+            "--property=Type=exec",
+
+            "--property=StandardOutput=journal",
+
+            "--property=StandardError=journal",
+
+            "--property=SyslogIdentifier=" + unite,
+
+            SCRIPT,
+
+            *arguments
+        ],
+
+        capture_output=True,
+        text=True,
+        errors="replace",
+        cwd="/",
+        env=ENVIRONNEMENT
+    )
+
+    # Recuperer seulement les sorties du script.
+    # Eviter la duplication des journaux PAM et systemd.
+
+    historique = subprocess.run(
+
+        [
+            "/usr/bin/journalctl",
+
+            "--unit=" + unite + ".service",
+
+            "--identifier=" + unite,
+
+            "--output=cat",
+
+            "--no-pager",
+
+            "--quiet",
+
+            "_TRANSPORT=stdout"
+        ],
+
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=30,
+        cwd="/",
+        env=ENVIRONNEMENT
+    )
+
+    sortie = historique.stdout.strip()
+
+    if sortie:
+
+        print(sortie)
+
+    if resultat.returncode != 0:
+
+        journal(
+            "Echec unite : " + unite,
+            syslog.LOG_ERR
+        )
+
+        print(
+            "ERREUR : Execution systemd en echec.",
+            file=sys.stderr
+        )
+        sys.stdout.flush()
+        sys.stderr.flush()
+        print("FRONTMAIL_MESSAGE=execution_echec", flush=True)
+
+        return 1
+
+    if historique.returncode != 0 or not sortie:
+
+        journal(
+            "Resultat detaille indisponible : " + unite,
+            syslog.LOG_WARNING
+        )
+
+        print(
+            "ATTENTION : Execution terminee, "
+            "mais resultat detaille indisponible."
+        )
+        sys.stdout.flush()
+        sys.stderr.flush()
+        print("FRONTMAIL_MESSAGE=resultat_indisponible", flush=True)
+
+        return 2
+
+    journal(
+        "Execution reussie : " + unite
+    )
+
+    print("OK Execution systemd terminee.")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    print("FRONTMAIL_MESSAGE=execution_ok", flush=True)
+
+    return 0
+
+
+# ============================================================
+# Programme principal
+# ============================================================
+
+def main():
+
+    if os.geteuid() != 0:
+
+        raise coder_erreur(PermissionError(
+            "Execution root obligatoire."
+        ), "action_invalide")
+
+    arguments = valider_arguments()
+
+    return executer(arguments)
+
+
+# ============================================================
+# Point d'entree
+# ============================================================
+
+if __name__ == "__main__":
+
+    try:
+
+        sys.exit(main())
+
+    except Exception as erreur:
+
+        journal(
+            str(erreur),
+            syslog.LOG_ERR
+        )
+
+        print(
+            "ERREUR : " + str(erreur),
+            file=sys.stderr
+        )
+
+        code = getattr(erreur, "code_frontmail", "erreur_generique")
+        secondes = getattr(erreur, "secondes_frontmail", None)
+        suffixe = "|" + str(secondes) if secondes is not None else ""
+        print("FRONTMAIL_CODE_ERREUR=" + code + suffixe, file=sys.stderr, flush=True)
+        sys.exit(1)

@@ -1,0 +1,12 @@
+[Unit]
+Description=Supervision RASPIFRONTMAIL toutes les 5 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=5min
+AccuracySec=1s
+Unit=raspifrontmail-monitor.service
+
+[Install]
+WantedBy=timers.target
+

@@ -1,0 +1,430 @@
+#!/usr/bin/python3 -I
+
+# --------------------------------------------------
+# RASPIFRONTMAIL
+# Consultation de la configuration SMTP sortante
+# Version 1.0
+# --------------------------------------------------
+
+import os
+import sys
+import re
+import json
+import stat
+import subprocess
+
+from pathlib import Path
+from datetime import datetime
+
+
+os.umask(0o077)
+
+POSTCONF = "/usr/sbin/postconf"
+POSTMAP = "/usr/sbin/postmap"
+
+TRANSPORT = "frontmail-out/unix"
+
+SASL_FILE = Path(
+    "/etc/postfix/frontmail_sasl_passwd"
+)
+
+SASL_DB = Path(
+    "/etc/postfix/frontmail_sasl_passwd.db"
+)
+
+CONFIG = Path(
+    "/etc/frontmail/smtp-sortant.json"
+)
+
+
+# --------------------------------------------------
+# Execution des commandes systeme
+# --------------------------------------------------
+
+def commande(*arguments):
+
+    resultat = subprocess.run(
+        arguments,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+        cwd="/",
+        env={
+            "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+            "LANG": "C",
+            "LC_ALL": "C"
+        }
+    )
+
+    if resultat.returncode != 0:
+
+        raise RuntimeError(
+            "Echec de la consultation systeme."
+        )
+
+    return resultat.stdout.strip()
+
+
+# --------------------------------------------------
+# Lecture des parametres Postfix
+# --------------------------------------------------
+
+def parametre_postfix(nom):
+
+    return commande(
+        POSTCONF,
+        "-h",
+        nom
+    )
+
+
+def parametres_transport():
+
+    sortie = commande(
+        POSTCONF,
+        "-P"
+    )
+
+    parametres = {}
+
+    prefixe = TRANSPORT + "/"
+
+    for ligne in sortie.splitlines():
+
+        if not ligne.startswith(prefixe):
+            continue
+
+        cle, separateur, valeur = ligne.partition("=")
+
+        if separateur:
+
+            nom = cle.strip()[len(prefixe):]
+
+            parametres[nom] = valeur.strip()
+
+    if not parametres:
+
+        raise RuntimeError(
+            "Transport SMTP sortant introuvable."
+        )
+
+    return parametres
+
+
+# --------------------------------------------------
+# Identification du serveur et du port
+# --------------------------------------------------
+
+def analyser_relais(relais):
+
+    if not relais:
+
+        return "", None
+
+    resultat = re.fullmatch(
+        r"\[([^\[\]\s]+)\]:(\d{1,5})",
+        relais
+    )
+
+    if not resultat:
+
+        raise RuntimeError(
+            "Format du relais SMTP non gere."
+        )
+
+    serveur = resultat.group(1)
+    port = int(resultat.group(2))
+
+    if not 1 <= port <= 65535:
+
+        raise RuntimeError(
+            "Port SMTP invalide."
+        )
+
+    return serveur, port
+
+
+# --------------------------------------------------
+# Verification des fichiers sensibles
+# --------------------------------------------------
+
+def fichier_securise(chemin):
+
+    try:
+
+        infos = chemin.lstat()
+
+        return (
+            stat.S_ISREG(infos.st_mode)
+            and infos.st_uid == 0
+            and infos.st_gid == 0
+            and stat.S_IMODE(infos.st_mode) == 0o600
+        )
+
+    except OSError:
+
+        return False
+
+
+# --------------------------------------------------
+# Consultation des identifiants
+# Aucun mot de passe retourne
+# --------------------------------------------------
+
+def consulter_identifiants(relais):
+
+    resultat = {
+        "identifiant": "",
+        "mot_de_passe_configure": False,
+        "fichiers_securises": False
+    }
+
+    resultat["fichiers_securises"] = (
+        fichier_securise(SASL_FILE)
+        and fichier_securise(SASL_DB)
+    )
+
+    if not resultat["fichiers_securises"]:
+
+        return resultat
+
+    if not relais:
+
+        return resultat
+
+    recherche = subprocess.run(
+        [
+            POSTMAP,
+            "-q",
+            relais,
+            "hash:" + str(SASL_FILE)
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+        cwd="/",
+        env={
+            "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+            "LC_ALL": "C"
+        }
+    )
+
+    if recherche.returncode == 1 and not recherche.stderr:
+
+        return resultat
+
+    if recherche.returncode != 0:
+
+        raise RuntimeError(
+            "Consultation de la table SASL impossible."
+        )
+
+    identifiant, separateur, secret = (
+        recherche.stdout.rstrip("\r\n").partition(":")
+    )
+
+    if separateur and identifiant and secret:
+
+        resultat["identifiant"] = identifiant
+
+        resultat["mot_de_passe_configure"] = True
+
+    return resultat
+
+
+# --------------------------------------------------
+# Lecture des parametres applicatifs
+# --------------------------------------------------
+
+def consulter_application():
+
+    resultat = {
+        "configuration_presente": False,
+        "adresse_expediteur": "",
+        "nom_expediteur": "RASPIFRONTMAIL",
+        "destinataire_notifications": ""
+    }
+
+    try:
+
+        infos = CONFIG.lstat()
+
+    except FileNotFoundError:
+
+        return resultat
+
+    if (
+        not stat.S_ISREG(infos.st_mode)
+        or infos.st_uid != 0
+        or infos.st_mode & 0o022
+    ):
+
+        raise RuntimeError(
+            "Configuration applicative non securisee."
+        )
+
+    donnees = json.loads(
+        CONFIG.read_text(encoding="utf-8")
+    )
+
+    if not isinstance(donnees, dict):
+
+        raise RuntimeError(
+            "Configuration applicative invalide."
+        )
+
+    for cle in (
+        "adresse_expediteur",
+        "nom_expediteur",
+        "destinataire_notifications"
+    ):
+
+        valeur = donnees.get(cle, resultat[cle])
+
+        if not isinstance(valeur, str):
+
+            raise RuntimeError(
+                "Parametre applicatif invalide."
+            )
+
+        resultat[cle] = valeur
+
+    resultat["configuration_presente"] = True
+
+    return resultat
+
+
+# --------------------------------------------------
+# Collecte de la configuration
+# --------------------------------------------------
+
+def collecter():
+
+    relais = parametre_postfix("relayhost")
+
+    transport_defaut = parametre_postfix(
+        "default_transport"
+    )
+
+    serveur, port = analyser_relais(relais)
+
+    options = parametres_transport()
+
+    niveau_tls = options.get(
+        "smtp_tls_security_level", ""
+    )
+
+    wrappermode = options.get(
+        "smtp_tls_wrappermode", "no"
+    )
+
+    authentification = (
+        options.get(
+            "smtp_sasl_auth_enable", "no"
+        ) == "yes"
+    )
+
+    if wrappermode == "yes":
+
+        chiffrement = "tls"
+
+    elif niveau_tls == "none":
+
+        chiffrement = "aucun"
+
+    elif niveau_tls in (
+        "may", "encrypt", "verify", "secure"
+    ):
+
+        chiffrement = "starttls"
+
+    else:
+
+        chiffrement = "inconnu"
+
+    identifiants = consulter_identifiants(relais)
+
+    application = consulter_application()
+
+    return {
+        "date_collecte":
+            datetime.now().astimezone().isoformat(),
+
+        "transport": "frontmail-out",
+
+        "transport_defaut": transport_defaut,
+
+        "actif": (
+            transport_defaut == "frontmail-out"
+            and bool(relais)
+        ),
+
+        "relayhost": relais,
+
+        "serveur": serveur,
+
+        "port": port,
+
+        "chiffrement": chiffrement,
+
+        "niveau_tls": niveau_tls,
+
+        "authentification": authentification,
+
+        "identifiant":
+            identifiants["identifiant"],
+
+        "mot_de_passe_configure":
+            identifiants["mot_de_passe_configure"],
+
+        "fichiers_securises":
+            identifiants["fichiers_securises"],
+
+        "application": application
+    }
+
+
+# --------------------------------------------------
+# Programme principal
+# --------------------------------------------------
+
+if __name__ == "__main__":
+
+    try:
+
+        if os.geteuid() != 0:
+
+            raise PermissionError(
+                "Execution root obligatoire."
+            )
+
+        if len(sys.argv) != 1:
+
+            raise ValueError(
+                "Arguments non autorises."
+            )
+
+        print(
+            json.dumps(
+                collecter(),
+                ensure_ascii=False,
+                indent=4
+            )
+        )
+
+    except Exception:
+
+        print(
+            json.dumps(
+                {
+                    "erreur":
+                        "Consultation SMTP sortante impossible."
+                },
+                ensure_ascii=False
+            )
+        )
+
+        sys.exit(1)
+

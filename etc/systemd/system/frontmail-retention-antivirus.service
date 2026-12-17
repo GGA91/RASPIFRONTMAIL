@@ -1,0 +1,21 @@
+[Unit]
+Description=RASPIFRONTMAIL - Retention des sauvegardes antivirus
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+
+ExecStart=/usr/local/sbin/frontmail-retention-antivirus nettoyer
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+
+StandardOutput=journal
+StandardError=journal
+
+TimeoutStartSec=120
+

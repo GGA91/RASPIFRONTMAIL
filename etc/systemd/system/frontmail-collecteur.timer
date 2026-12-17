@@ -1,0 +1,11 @@
+[Unit]
+Description=RASPIFRONTMAIL - Collecte toutes les minutes
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+Persistent=true
+Unit=frontmail-collecteur.service
+
+[Install]
+WantedBy=timers.target

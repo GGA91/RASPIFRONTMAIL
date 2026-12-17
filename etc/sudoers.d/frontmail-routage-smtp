@@ -1,0 +1,4 @@
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-gestion-routage-smtp consulter
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-gestion-routage-smtp verifier
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-gestion-routage-smtp simuler
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-gestion-routage-smtp appliquer

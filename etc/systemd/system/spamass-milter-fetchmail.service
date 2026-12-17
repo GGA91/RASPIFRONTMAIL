@@ -1,0 +1,33 @@
+[Unit]
+Description=RASPIFRONTMAIL - Milter antispam Fetchmail
+Requires=spamd.service
+BindsTo=spamd.service
+After=spamd.service
+PartOf=spamd.service
+
+[Service]
+Type=simple
+
+User=spamass-milter
+Group=postfix
+UMask=0007
+
+EnvironmentFile=/etc/default/spamass-milter-fetchmail
+
+ExecStartPre=/usr/bin/rm -f /var/spool/postfix/spamass-fetchmail/spamass.sock
+
+ExecStart=/usr/sbin/spamass-milter -p /var/spool/postfix/spamass-fetchmail/spamass.sock $OPTIONS
+
+ExecStartPost=/bin/sh -c 'for i in $(seq 1 50); do if test -S /var/spool/postfix/spamass-fetchmail/spamass.sock; then chmod 660 /var/spool/postfix/spamass-fetchmail/spamass.sock; exit $?; fi; sleep 0.1; done; exit 1'
+
+ExecStopPost=/usr/bin/rm -f /var/spool/postfix/spamass-fetchmail/spamass.sock
+
+Restart=on-failure
+RestartSec=5s
+
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+

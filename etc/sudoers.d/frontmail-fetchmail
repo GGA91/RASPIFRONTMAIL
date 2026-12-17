@@ -1,0 +1,34 @@
+# Consultation de Fetchmail
+
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-etat-fetchmail ""
+
+# Consultation des comptes externes
+
+www-data ALL=(root) NOPASSWD: /usr/local/sbin/frontmail-liste-comptes-fetchmail ""
+
+# Maintenance de Fetchmail
+
+Cmnd_Alias FRONTMAIL_FETCHMAIL_MAINTENANCE = \
+    /usr/local/sbin/frontmail-maintenance-fetchmail demarrer, \
+    /usr/local/sbin/frontmail-maintenance-fetchmail arreter, \
+    /usr/local/sbin/frontmail-maintenance-fetchmail redemarrer, \
+    /usr/local/sbin/frontmail-maintenance-fetchmail relever, \
+    /usr/local/sbin/frontmail-maintenance-fetchmail watchdog
+
+www-data ALL=(root) NOPASSWD: FRONTMAIL_FETCHMAIL_MAINTENANCE
+
+# Administration des comptes Fetchmail - Moteur V6
+
+Cmnd_Alias FRONTMAIL_FETCHMAIL_COMPTES = \
+    /usr/local/sbin/frontmail-gestion-comptes-fetchmail simuler-ajout, \
+    /usr/local/sbin/frontmail-gestion-comptes-fetchmail ajouter, \
+    /usr/local/sbin/frontmail-gestion-comptes-fetchmail simuler-modification, \
+    /usr/local/sbin/frontmail-gestion-comptes-fetchmail modifier, \
+    /usr/local/sbin/frontmail-gestion-comptes-fetchmail simuler-activation, \
+    /usr/local/sbin/frontmail-gestion-comptes-fetchmail activer, \
+    /usr/local/sbin/frontmail-gestion-comptes-fetchmail simuler-desactivation, \
+    /usr/local/sbin/frontmail-gestion-comptes-fetchmail desactiver, \
+    /usr/local/sbin/frontmail-gestion-comptes-fetchmail simuler-suppression, \
+    /usr/local/sbin/frontmail-gestion-comptes-fetchmail supprimer
+
+www-data ALL=(root) NOPASSWD: FRONTMAIL_FETCHMAIL_COMPTES

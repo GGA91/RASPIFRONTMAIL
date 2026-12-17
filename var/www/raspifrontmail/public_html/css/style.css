@@ -1,0 +1,1541 @@
+
+:root {
+    --bleu: #234567;
+    --bleu-clair: #eaf0f6;
+    --fond: #f4f6f9;
+    --blanc: #ffffff;
+    --texte: #263238;
+    --gris: #64748b;
+    --bordure: #dce2e8;
+    --vert: #198754;
+    --rouge: #c62828;
+    --orange: #d97706;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    font-family: Arial, Helvetica, sans-serif;
+    font-size: 15px;
+    background: var(--fond);
+    color: var(--texte);
+}
+
+header {
+    background: var(--bleu);
+    color: white;
+    padding: 22px 30px;
+}
+
+header h1 {
+    margin: 0;
+    font-size: 28px;
+    letter-spacing: 1px;
+}
+
+header p {
+    margin: 6px 0 0;
+    color: #dce6f0;
+}
+
+nav {
+    display: flex;
+    flex-wrap: wrap;
+    background: white;
+    border-bottom: 1px solid var(--bordure);
+    padding: 0 20px;
+}
+
+nav a {
+    padding: 16px 18px;
+    text-decoration: none;
+    color: var(--bleu);
+    font-weight: bold;
+    border-bottom: 3px solid transparent;
+}
+
+nav a:hover,
+nav a.active {
+    background: var(--bleu-clair);
+    border-bottom-color: var(--bleu);
+}
+
+main {
+    max-width: 1600px;
+    margin: auto;
+    padding: 25px;
+}
+
+h2 {
+    color: var(--bleu);
+    font-size: 22px;
+    margin: 25px 0 15px;
+}
+
+.grille {
+    display: grid;
+    grid-template-columns: repeat(
+        auto-fit, minmax(190px, 1fr)
+    );
+    gap: 15px;
+}
+
+.carte {
+    background: white;
+    border: 1px solid var(--bordure);
+    border-radius: 6px;
+    padding: 18px;
+}
+
+.libelle {
+    color: var(--gris);
+    font-size: 14px;
+    margin-bottom: 10px;
+}
+
+.valeur {
+    font-size: 30px;
+    font-weight: bold;
+    color: var(--bleu);
+}
+
+.detail {
+    font-size: 13px;
+    color: var(--gris);
+    margin-top: 8px;
+}
+
+.vert {
+    color: var(--vert);
+}
+
+.rouge {
+    color: var(--rouge);
+}
+
+.orange {
+    color: var(--orange);
+}
+
+.service {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 15px;
+}
+
+.voyant {
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    background: var(--gris);
+    flex-shrink: 0;
+}
+
+.voyant.actif {
+    background: var(--vert);
+}
+
+.voyant.inactif {
+    background: var(--rouge);
+}
+
+.voyant.inconnu {
+    background: #b45309;
+}
+
+.barre {
+    height: 10px;
+    background: #e2e8f0;
+    border-radius: 5px;
+    overflow: hidden;
+    margin-top: 12px;
+}
+
+.barre-remplissage {
+    height: 100%;
+    background: var(--vert);
+    border-radius: 5px;
+}
+
+.alerte {
+    padding: 15px;
+    background: #fff3cd;
+    border: 1px solid #e8ca76;
+    border-radius: 5px;
+    color: #856404;
+    margin-bottom: 15px;
+}
+
+.information {
+    background: white;
+    border: 1px solid var(--bordure);
+    padding: 15px;
+    border-radius: 5px;
+    margin-bottom: 15px;
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+    background: white;
+}
+
+th, td {
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--bordure);
+    text-align: left;
+}
+
+th {
+    background: var(--bleu-clair);
+    color: var(--bleu);
+}
+
+footer {
+    padding: 20px;
+    text-align: center;
+    color: var(--gris);
+    font-size: 13px;
+}
+
+/* =========================================
+   Gestion des domaines de messagerie
+   ========================================= */
+
+.table-domaines {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.table-domaines th {
+    padding: 14px 12px;
+    text-align: left;
+    background-color: #e9eef4;
+    border-bottom: 2px solid #cbd5e1;
+    color: #334155;
+}
+
+.table-domaines td {
+    padding: 14px 12px;
+    border-bottom: 1px solid #e2e8f0;
+    vertical-align: middle;
+}
+
+.table-domaines tbody tr:hover {
+    background-color: #f1f5f9;
+}
+
+.table-domaines th:nth-child(2),
+.table-domaines td:nth-child(2) {
+    text-align: center;
+}
+
+.table-domaines .voyant {
+    display: inline-block;
+    margin-right: 6px;
+}
+
+.table-domaines button,
+.actions-domaines button {
+    padding: 8px 14px;
+    border: 0;
+    border-radius: 5px;
+    background-color: #2563eb;
+    color: white;
+    cursor: pointer;
+}
+
+.table-domaines button:disabled,
+.actions-domaines button:disabled {
+    background-color: #94a3b8;
+    cursor: not-allowed;
+}
+
+.actions-domaines {
+    margin-top: 20px;
+}
+
+/* =========================================
+   Authentification et sécurité
+   ========================================= */
+
+.auth-carte {
+    max-width: 440px;
+    margin: 40px auto;
+    padding: 30px;
+    background: var(--blanc);
+    border: 1px solid var(--bordure);
+    border-radius: 6px;
+    box-shadow: 0 3px 12px rgba(0, 0, 0, 0.06);
+}
+
+.auth-carte h2 {
+    margin: 0 0 12px;
+    text-align: center;
+}
+
+.auth-sous-titre {
+    text-align: center;
+    color: var(--gris);
+    font-size: 14px;
+    margin-bottom: 25px;
+}
+
+.auth-champ {
+    margin-bottom: 20px;
+}
+
+.auth-champ label {
+    display: block;
+    margin-bottom: 8px;
+    font-weight: bold;
+    color: var(--bleu);
+}
+
+.auth-champ input {
+    width: 100%;
+    padding: 12px;
+    font-size: 15px;
+    border: 1px solid var(--bordure);
+    border-radius: 5px;
+    background: var(--blanc);
+    color: var(--texte);
+}
+
+.auth-champ input:focus {
+    outline: 2px solid var(--bleu);
+    outline-offset: 1px;
+}
+
+.auth-bouton {
+    width: 100%;
+    padding: 13px;
+    background: var(--bleu);
+    color: var(--blanc);
+    font-size: 15px;
+    font-weight: bold;
+    border: 0;
+    border-radius: 5px;
+    cursor: pointer;
+}
+
+.auth-bouton:hover {
+    background: #193550;
+}
+
+.auth-liens {
+    margin-top: 20px;
+    text-align: center;
+}
+
+.auth-liens a {
+    color: var(--bleu);
+    font-size: 14px;
+    text-decoration: none;
+}
+
+.auth-liens a:hover {
+    text-decoration: underline;
+}
+
+.auth-securite {
+    margin-top: 25px;
+    padding-top: 15px;
+    border-top: 1px solid var(--bordure);
+    text-align: center;
+    color: var(--gris);
+    font-size: 13px;
+}
+
+.auth-erreur {
+    padding: 12px;
+    margin-bottom: 20px;
+    border: 1px solid #efb4b4;
+    border-radius: 5px;
+    background: #fce8e8;
+    color: var(--rouge);
+}
+
+.auth-succes {
+    padding: 12px;
+    margin-bottom: 20px;
+    border: 1px solid #a3cfbb;
+    border-radius: 5px;
+    background: #e8f5e9;
+    color: var(--vert);
+}
+
+.auth-mot-de-passe {
+    position: relative;
+}
+
+.auth-mot-de-passe input {
+    padding-right: 85px;
+}
+
+.auth-afficher-mdp {
+    position: absolute;
+    top: 50%;
+    right: 10px;
+    transform: translateY(-50%);
+    background: transparent;
+    border: 0;
+    color: var(--gris);
+    cursor: pointer;
+    font-size: 12px;
+}
+
+@media (max-width: 480px) {
+    .auth-carte {
+        margin: 15px auto;
+        padding: 20px;
+    }
+}
+
+/* =========================================
+   Utilisateur connecté et déconnexion
+   ========================================= */
+nav {
+    display: flex;
+    align-items: center;
+}
+
+.nav-utilisateur {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    margin-left: auto;
+    padding: 6px 0 6px 20px;
+}
+
+.nav-nom-role {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 15px;
+}
+
+.nav-identite {
+    display: flex;
+    flex-direction: column;
+    text-align: right;
+    gap: 4px;
+}
+
+.nav-nom {
+    color: var(--bleu);
+    font-size: 14px;
+    font-weight: bold;
+}
+
+.nav-mail {
+    color: var(--bleu);
+    font-size: 14px;
+    font-weight: bold;
+}
+
+.nav-role {
+    color: var(--gris);
+    font-size: 12px;
+}
+
+.nav-utilisateur form {
+    margin: 0;
+}
+
+.nav-deconnexion {
+    padding: 9px 15px;
+    border: 1px solid var(--rouge);
+    border-radius: 5px;
+    background: var(--blanc);
+    color: var(--rouge);
+    font-size: 13px;
+    font-weight: bold;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+}
+
+.nav-deconnexion:hover {
+    background: var(--rouge);
+    color: var(--blanc);
+}
+
+@media (max-width: 700px) {
+
+    .nav-utilisateur {
+        width: 100%;
+        justify-content: flex-end;
+        border-top: 1px solid var(--bordure);
+        padding: 12px 0;
+    }
+}
+
+/* =========================================
+   Formulaire de gestion des domaines
+   ========================================= */
+
+.formulaire-domaine {
+    max-width: 700px;
+}
+
+.formulaire-domaine label {
+    display: block;
+    font-weight: bold;
+    margin-top: 20px;
+    margin-bottom: 8px;
+}
+
+.formulaire-domaine input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 12px;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    font-size: 15px;
+}
+
+.formulaire-domaine input[readonly] {
+    background-color: #f1f5f9;
+    color: #64748b;
+}
+
+.formulaire-domaine .detail {
+    margin-top: 8px;
+}
+
+.formulaire-domaine .information {
+    margin-top: 20px;
+}
+
+.bouton-domaine,
+.actions-domaines .bouton-domaine {
+    display: inline-block;
+    padding: 11px 20px;
+    background-color: #2563eb;
+    color: #ffffff;
+    border: none;
+    border-radius: 6px;
+    text-decoration: none;
+    font-size: 14px;
+    cursor: pointer;
+}
+
+.bouton-domaine:hover {
+    background-color: #1d4ed8;
+}
+
+.bouton-annuler {
+    display: inline-block;
+    padding: 11px 20px;
+    margin-left: 10px;
+    background-color: #64748b;
+    color: #ffffff;
+    border-radius: 6px;
+    text-decoration: none;
+}
+
+.bouton-annuler:hover {
+    background-color: #475569;
+}
+
+.confirmation-domaine {
+    background-color: #dcfce7;
+    color: #166534;
+    border: 1px solid #86efac;
+    padding: 15px;
+    border-radius: 6px;
+    margin-bottom: 20px;
+}
+
+/* =========================================
+   Suppression des domaines
+   ========================================= */
+
+.bouton-supprimer,
+.actions-domaines .bouton-supprimer {
+    display: inline-block;
+    padding: 9px 16px;
+    background-color: #dc2626;
+    color: #ffffff;
+    border: none;
+    border-radius: 6px;
+    text-decoration: none;
+    font-size: 14px;
+    cursor: pointer;
+}
+
+.bouton-supprimer:hover {
+    background-color: #b91c1c;
+    color: #ffffff;
+}
+
+.avertissement-domaine {
+    margin-top: 25px;
+    padding: 16px;
+    background-color: #fff7ed;
+    border: 1px solid #fdba74;
+    border-radius: 6px;
+    color: #9a3412;
+}
+
+.formulaire-domaine .confirmation-suppression {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-top: 25px;
+    font-weight: normal;
+    cursor: pointer;
+}
+
+.formulaire-domaine .confirmation-suppression input {
+    width: 18px;
+    height: 18px;
+    flex-shrink: 0;
+}
+
+/* =========================================
+   Gestion des destinataires
+   ========================================= */
+
+.filtres-destinataires {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 20px;
+    margin-bottom: 25px;
+}
+
+.filtres-destinataires > div {
+    flex: 1;
+    min-width: 180px;
+}
+
+.filtres-destinataires > div:last-child {
+    flex: 0 0 auto;
+    min-width: auto;
+}
+
+.filtres-destinataires label {
+    display: block;
+    font-weight: bold;
+    margin-bottom: 8px;
+}
+
+.filtres-destinataires input,
+.filtres-destinataires select {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 11px;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    background-color: white;
+    font-size: 15px;
+}
+
+.table-destinataires {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.table-destinataires th {
+    padding: 14px 12px;
+    text-align: left;
+    background-color: #e9eef4;
+    border-bottom: 2px solid #cbd5e1;
+    color: #334155;
+}
+
+.table-destinataires td {
+    padding: 14px 12px;
+    border-bottom: 1px solid #e2e8f0;
+    vertical-align: middle;
+}
+
+.table-destinataires tbody tr:hover {
+    background-color: #f1f5f9;
+}
+
+.table-destinataires .voyant {
+    display: inline-block;
+    margin-right: 6px;
+}
+
+.table-destinataires button:disabled {
+    padding: 8px 14px;
+    border: none;
+    border-radius: 5px;
+    background-color: #94a3b8;
+    color: white;
+    cursor: not-allowed;
+}
+
+.table-destinataires tr[hidden] {
+    display: none;
+}
+
+#aucun-destinataire td {
+    text-align: center;
+    color: #64748b;
+    padding: 30px;
+}
+
+/* Liste des domaines dans les formulaires */
+
+.formulaire-domaine select {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 12px;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    background-color: #ffffff;
+    font-size: 15px;
+}
+
+/* =========================================
+   Gestion de la file d'attente Postfix
+   ========================================= */
+
+.actions-postfix {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 20px;
+}
+
+.file-postfix-vide {
+    text-align: center;
+    padding: 45px 20px;
+    color: #166534;
+    background-color: #f0fdf4;
+    border: 1px solid #bbf7d0;
+    border-radius: 6px;
+}
+
+.file-postfix-vide .voyant {
+    display: inline-block;
+    margin-right: 8px;
+}
+
+.file-postfix-vide .detail {
+    margin-top: 12px;
+    color: #64748b;
+}
+
+.table-postfix {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.table-postfix th {
+    padding: 14px 12px;
+    text-align: left;
+    background-color: #e9eef4;
+    color: #334155;
+    border-bottom: 2px solid #cbd5e1;
+}
+
+.table-postfix td {
+    padding: 14px 12px;
+    border-bottom: 1px solid #e2e8f0;
+    vertical-align: middle;
+    overflow-wrap: anywhere;
+}
+
+.table-postfix tbody tr:hover {
+    background-color: #f1f5f9;
+}
+
+.queue-id {
+    font-family: monospace;
+    font-size: 13px;
+}
+
+.destinataire-postfix {
+    margin-bottom: 8px;
+}
+
+.destinataire-postfix:last-child {
+    margin-bottom: 0;
+}
+
+.motif-postfix {
+    margin-top: 5px;
+    color: #b45309;
+    font-size: 12px;
+    max-width: 400px;
+}
+
+.boutons-postfix {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.boutons-postfix button:disabled,
+.actions-postfix button:disabled {
+    padding: 8px 14px;
+    border: none;
+    border-radius: 5px;
+    background-color: #94a3b8;
+    color: #ffffff;
+    cursor: not-allowed;
+}
+
+.actions-postfix form {
+    margin: 0;
+}
+
+.actions-postfix .bouton-domaine:disabled {
+    background-color: #94a3b8;
+    cursor: not-allowed;
+}
+
+/* =========================================
+   Actions individuelles Postfix
+   ========================================= */
+
+.boutons-postfix form {
+    margin: 0;
+}
+
+.boutons-postfix button {
+    padding: 8px 12px;
+    border: none;
+    border-radius: 5px;
+    font-size: 13px;
+    cursor: pointer;
+    color: #ffffff;
+}
+
+.bouton-consulter {
+    background-color: #475569;
+    color: #ffffff;
+}
+
+.bouton-consulter:hover {
+    background-color: #334155;
+}
+
+.bouton-retenir {
+    background-color: #d97706;
+    color: #ffffff;
+}
+
+.bouton-retenir:hover {
+    background-color: #b45309;
+}
+
+.bouton-liberer {
+    background-color: #16a34a;
+    color: #ffffff;
+}
+
+.bouton-liberer:hover {
+    background-color: #15803d;
+}
+
+.entetes-postfix {
+    padding: 20px;
+    background-color: #1e293b;
+    color: #e2e8f0;
+    border-radius: 6px;
+    font-family: monospace;
+    font-size: 13px;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    overflow-x: auto;
+}
+
+/* =========================================
+   Protection antispam
+   ========================================= */
+
+.table-antispam {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.table-antispam th {
+    padding: 14px 12px;
+    text-align: left;
+    background-color: #e9eef4;
+    color: #334155;
+    border-bottom: 2px solid #cbd5e1;
+}
+
+.table-antispam td {
+    padding: 12px;
+    border-bottom: 1px solid #e2e8f0;
+    vertical-align: top;
+}
+
+.table-antispam tbody tr:hover {
+    background-color: #f1f5f9;
+}
+
+.message-id-antispam {
+    font-family: monospace;
+    font-size: 12px;
+    max-width: 350px;
+    overflow-wrap: anywhere;
+}
+
+.details-antispam summary {
+    display: inline-block;
+    padding: 8px 14px;
+    background-color: #475569;
+    color: #ffffff;
+    border-radius: 5px;
+    cursor: pointer;
+    font-size: 13px;
+}
+
+.details-antispam[open] summary {
+    background-color: #214361;
+}
+
+.details-antispam h4 {
+    margin-top: 15px;
+    margin-bottom: 8px;
+}
+
+.regles-antispam {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    min-width: 220px;
+    max-width: 450px;
+}
+
+.regle-antispam {
+    padding: 5px 8px;
+    background-color: #e9eef4;
+    color: #334155;
+    border-radius: 4px;
+    font-family: monospace;
+    font-size: 11px;
+    overflow-wrap: anywhere;
+}
+
+.details-antispam pre {
+    max-width: 450px;
+}
+
+.actions-antispam {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 15px;
+}
+
+.actions-antispam button:disabled {
+    padding: 10px 18px;
+    border: none;
+    border-radius: 5px;
+    background-color: #94a3b8;
+    color: #ffffff;
+    cursor: not-allowed;
+}
+
+.grille-antispam {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+@media (max-width: 1000px) {
+    .grille-antispam {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+@media (max-width: 500px) {
+    .grille-antispam {
+        grid-template-columns: 1fr;
+    }
+}
+
+/* =========================================
+   Apprentissage bayésien
+   ========================================= */
+
+.grille-bayes {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.progression-bayes {
+    margin-top: 20px;
+    margin-bottom: 20px;
+}
+
+.progression-bayes h3 {
+    margin-top: 0;
+    margin-bottom: 20px;
+}
+
+.bayes-ligne {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 18px;
+    margin-bottom: 8px;
+    font-size: 14px;
+}
+
+.bayes-barre {
+    height: 16px;
+    background-color: #e2e8f0;
+    border-radius: 8px;
+    overflow: hidden;
+}
+
+.bayes-remplissage {
+    height: 100%;
+    border-radius: 8px;
+    transition: width 0.4s ease;
+}
+
+.bayes-spam {
+    background-color: #d97706;
+}
+
+.bayes-ham {
+    background-color: #16a34a;
+}
+
+.bayes-etat {
+    margin-top: 20px;
+    margin-bottom: 15px;
+    font-weight: 600;
+}
+
+@media (max-width: 1000px) {
+    .grille-bayes {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+@media (max-width: 500px) {
+    .grille-bayes {
+        grid-template-columns: 1fr;
+    }
+}
+
+/* =========================================
+   Apprentissage Bayes - Importation EML
+   ========================================= */
+
+.choix-bayes {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 20px;
+    margin: 15px 0 25px;
+}
+
+.choix-bayes label {
+    display: flex;
+    align-items: center;
+    gap: 15px;
+    padding: 20px;
+    border: 2px solid;
+    border-radius: 8px;
+    cursor: pointer;
+}
+
+.choix-bayes-spam {
+    background-color: #fef2f2;
+    border-color: #fca5a5;
+    color: #b91c1c;
+}
+
+.choix-bayes-ham {
+    background-color: #f0fdf4;
+    border-color: #86efac;
+    color: #15803d;
+}
+
+.choix-bayes-spam:has(input:checked) {
+    border-color: #dc2626;
+    background-color: #fee2e2;
+}
+
+.choix-bayes-ham:has(input:checked) {
+    border-color: #16a34a;
+    background-color: #dcfce7;
+}
+
+.choix-bayes input[type="radio"] {
+    width: 20px;
+    height: 20px;
+    flex-shrink: 0;
+}
+
+.choix-bayes strong {
+    display: block;
+    font-size: 20px;
+}
+
+.choix-bayes small {
+    display: block;
+    margin-top: 5px;
+    font-size: 13px;
+}
+
+#messages {
+    display: block;
+    box-sizing: border-box;
+    width: 100%;
+    padding: 20px;
+    margin: 10px 0;
+    border: 2px dashed #94a3b8;
+    border-radius: 8px;
+    background-color: #f8fafc;
+}
+
+@media (max-width: 600px) {
+    .choix-bayes {
+        grid-template-columns: 1fr;
+    }
+}
+
+/* =========================================
+   Parametres de la protection antispam
+   ========================================= */
+
+.parametres-antispam {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 20px;
+    margin: 20px 0 30px;
+}
+
+.parametres-antispam input[type="number"] {
+    box-sizing: border-box;
+    width: 100%;
+    padding: 12px;
+    margin: 8px 0;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    font-size: 18px;
+    font-weight: 600;
+    color: #214361;
+    background-color: #ffffff;
+}
+
+.options-bayes {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 20px;
+    margin: 20px 0;
+}
+
+.option-antispam {
+    display: flex;
+    align-items: center;
+    gap: 15px;
+    padding: 20px;
+    border: 1px solid #cbd5e1;
+    background-color: #f8fafc;
+    border-radius: 8px;
+    cursor: pointer;
+}
+
+.option-antispam:has(input:checked) {
+    background-color: #f0fdf4;
+    border-color: #86efac;
+}
+
+.option-antispam input[type="checkbox"] {
+    width: 20px;
+    height: 20px;
+    flex-shrink: 0;
+    accent-color: #16a34a;
+}
+
+.option-antispam strong {
+    display: block;
+    font-size: 16px;
+}
+
+.option-antispam small {
+    display: block;
+    margin-top: 6px;
+    font-size: 13px;
+    font-weight: normal;
+    color: #64748b;
+}
+
+.coherence-antispam {
+    margin: 20px 0;
+    font-weight: 600;
+}
+
+#enregistrer-antispam:disabled {
+    background-color: #94a3b8;
+    color: #ffffff;
+    cursor: not-allowed;
+}
+
+@media (max-width: 1000px) {
+
+    .parametres-antispam,
+    .options-bayes {
+        grid-template-columns: 1fr;
+    }
+}
+
+/* ==================================================
+   MAINTENANCE ANTIVIRUS
+   ================================================== */
+
+.grille-maintenance {
+
+    display: grid;
+
+    grid-template-columns:
+        repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+
+    gap: 20px;
+
+    margin-top: 20px;
+}
+
+.carte-maintenance {
+
+    display: flex;
+
+    flex-direction: column;
+}
+
+.description-maintenance {
+
+    line-height: 1.6;
+
+    flex: 1;
+}
+
+.formulaire-maintenance {
+
+    margin-top: auto;
+}
+
+.formulaire-maintenance button:disabled {
+
+    opacity: 0.45;
+
+    cursor: not-allowed;
+}
+
+.resultat-maintenance {
+
+    white-space: pre-wrap;
+
+    overflow-wrap: anywhere;
+
+    line-height: 1.6;
+
+    padding: 15px;
+
+    border: 1px solid #64748b;
+
+    border-radius: 6px;
+
+    font-family: monospace;
+
+    font-size: 0.9rem;
+}
+
+/* =========================================
+   Gestion des utilisateurs
+   ========================================= */
+
+.table-utilisateurs {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.table-utilisateurs th {
+    padding: 14px 12px;
+    text-align: left;
+    background-color: #e9eef4;
+    border-bottom: 2px solid #cbd5e1;
+    color: #334155;
+    white-space: nowrap;
+}
+
+.table-utilisateurs td {
+    padding: 14px 12px;
+    border-bottom: 1px solid #e2e8f0;
+    vertical-align: middle;
+}
+
+.table-utilisateurs tbody tr:hover {
+    background-color: #f1f5f9;
+}
+
+.table-utilisateurs .voyant {
+    display: inline-block;
+    margin-right: 6px;
+}
+
+.role-utilisateur {
+    display: inline-block;
+    padding: 5px 9px;
+    border-radius: 4px;
+    font-size: 13px;
+    font-weight: bold;
+    white-space: nowrap;
+}
+
+.role-administrateur {
+    background-color: #eaf0f6;
+    color: var(--bleu);
+}
+
+.role-consultation {
+    background-color: #f1f5f9;
+    color: var(--gris);
+}
+
+.actions-utilisateur {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+
+.actions-utilisateur form {
+    margin: 0;
+}
+
+.actions-utilisateur button {
+    padding: 8px 12px;
+    border: 0;
+    border-radius: 5px;
+    font-size: 13px;
+    cursor: pointer;
+}
+
+.actions-utilisateurs {
+    margin-top: 20px;
+}
+
+.actions-utilisateur button:disabled,
+.actions-utilisateurs button:disabled {
+    background-color: #94a3b8;
+    color: #ffffff;
+    cursor: not-allowed;
+}
+
+/* Modification des utilisateurs */
+
+.bouton-modifier-utilisateur {
+    display: inline-block;
+    padding: 8px 12px;
+    background-color: #2563eb;
+    color: #ffffff;
+    text-decoration: none;
+    border-radius: 5px;
+    font-size: 13px;
+    white-space: nowrap;
+}
+
+.bouton-modifier-utilisateur:hover {
+    background-color: #1d4ed8;
+    color: #ffffff;
+}
+
+/* =========================================
+   Actions sur les comptes utilisateurs
+   ========================================= */
+
+.bouton-action-utilisateur {
+    display: inline-block;
+    padding: 8px 12px;
+    border: 0;
+    border-radius: 5px;
+    color: #ffffff;
+    text-decoration: none;
+    font-size: 13px;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.bouton-desactiver-utilisateur {
+    background-color: #d97706;
+}
+
+.bouton-desactiver-utilisateur:hover {
+    background-color: #b45309;
+    color: #ffffff;
+}
+
+.bouton-reactiver-utilisateur {
+    background-color: #198754;
+}
+
+.bouton-reactiver-utilisateur:hover {
+    background-color: #146c43;
+    color: #ffffff;
+}
+
+.bouton-supprimer-utilisateur {
+    background-color: #dc2626;
+}
+
+.bouton-supprimer-utilisateur:hover {
+    background-color: #b91c1c;
+    color: #ffffff;
+}
+
+.formulaire-domaine button.bouton-action-utilisateur {
+    padding: 11px 20px;
+    font-size: 14px;
+}
+
+/* Modification administrative du mot de passe */
+
+.bouton-mdp-utilisateur {
+    background-color: #475569;
+}
+
+.bouton-mdp-utilisateur:hover {
+    background-color: #334155;
+    color: #ffffff;
+}
+
+.formulaire-domaine .auth-mot-de-passe input {
+    padding-right: 90px;
+}
+
+/* =========================================
+   Gestion du compte personnel
+   ========================================= */
+
+.grille-mon-compte {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 20px;
+    margin-top: 25px;
+    align-items: start;
+}
+
+.grille-mon-compte .formulaire-domaine {
+    max-width: none;
+    min-width: 0;
+}
+
+.grille-mon-compte h2 {
+    margin-top: 0;
+}
+
+.compte-valeur {
+    font-size: 24px;
+}
+
+.compte-date {
+    font-size: 20px;
+}
+
+/* Lien vers le compte personnel */
+
+nav .nav-nom-role a.nav-nom {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--bleu);
+    font-size: 14px;
+    font-weight: bold;
+    text-decoration: none;
+}
+
+nav .nav-nom-role a.nav-nom:hover {
+    background: transparent;
+    color: var(--bleu);
+    text-decoration: underline;
+}
+
+/* Présentation sur écran réduit */
+
+@media (max-width: 1000px) {
+
+    .grille-mon-compte {
+        grid-template-columns: 1fr;
+    }
+}
+
+/* Sélecteur de langue — authentification */
+.auth-langue {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    margin: 0 0 24px;
+    font-size: 13px;
+}
+.auth-langue label { color: var(--gris); }
+.auth-langue select, .auth-langue button {
+    max-width: 100%;
+    min-width: 0;
+    padding: 6px 9px;
+    font: inherit;
+    color: var(--bleu);
+    background: var(--blanc);
+    border: 1px solid var(--bordure);
+    border-radius: 5px;
+}
+.auth-langue select:focus-visible, .auth-langue button:focus-visible {
+    outline: 2px solid var(--bleu);
+    outline-offset: 2px;
+}
+.auth-langue button { cursor: pointer; }
+
+/* =========================================
+   Accès explicite au compte personnel
+   ========================================= */
+.nav-actions-compte {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+nav .nav-actions-compte a.nav-compte {
+    display: inline-block;
+    padding: 9px 15px;
+    border: 1px solid var(--bleu);
+    border-radius: 5px;
+    background: var(--blanc);
+    color: var(--bleu);
+    font-size: 13px;
+    font-weight: bold;
+    text-decoration: none;
+    white-space: nowrap;
+}
+
+nav .nav-actions-compte a.nav-compte:hover,
+nav .nav-actions-compte a.nav-compte.active {
+    background: var(--bleu);
+    color: var(--blanc);
+    border-color: var(--bleu);
+}
+
+@media (max-width: 700px) {
+    .nav-utilisateur {
+        flex-wrap: wrap;
+    }
+    .nav-identite {
+        min-width: 0;
+        overflow-wrap: anywhere;
+    }
+    .nav-actions-compte {
+        justify-content: flex-end;
+    }
+}

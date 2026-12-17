@@ -1,0 +1,178 @@
+#!/usr/bin/python3 -I
+
+import os
+import sys
+import re
+import syslog
+import pwd
+import tempfile
+import subprocess
+
+from email import policy
+from email.parser import BytesHeaderParser
+
+class ErreurAntispam(Exception):
+    def __init__(self, code, erreur):
+        super().__init__(str(erreur))
+        self.code = code
+
+
+os.umask(0o077)
+
+TAILLE_MAX = 5 * 1024 * 1024
+
+syslog.openlog(
+    "frontmail-bayes-admin",
+    syslog.LOG_PID,
+    syslog.LOG_AUTH
+)
+
+
+def main():
+
+    utilisateur = pwd.getpwuid(os.geteuid()).pw_name
+
+    if utilisateur != "spamass-milter":
+        raise ErreurAntispam('execution_invalide', PermissionError(
+            "Identite d'execution incorrecte."
+        ))
+
+    if len(sys.argv) != 2:
+        raise ErreurAntispam('arguments_invalides', ValueError(
+            "Un seul parametre attendu."
+        ))
+
+    action = sys.argv[1]
+
+    if action not in ("spam", "ham"):
+        raise ErreurAntispam('classification_invalide', ValueError(
+            "Classification non autorisee."
+        ))
+
+    # Lecture limitee du message depuis PHP
+
+    contenu = sys.stdin.buffer.read(TAILLE_MAX + 1)
+
+    if not contenu:
+        raise ErreurAntispam('message_vide', ValueError("Message vide."))
+
+    if len(contenu) > TAILLE_MAX:
+        raise ErreurAntispam('fichier_taille', ValueError("Message trop volumineux."))
+
+    # Verification minimale du format EML
+
+    if not re.search(rb"\r?\n\r?\n", contenu):
+        raise ErreurAntispam('separateur_absent', ValueError(
+            "Separateur des en-tetes absent."
+        ))
+
+    entetes = BytesHeaderParser(
+        policy=policy.default
+    ).parsebytes(contenu)
+
+    if not entetes.get("From"):
+        raise ErreurAntispam('entete_from_absente', ValueError(
+            "En-tete From absent."
+        ))
+
+    if not entetes.get("Subject") and not entetes.get("Date"):
+        raise ErreurAntispam('entetes_incompletes', ValueError(
+            "En-tetes du message incomplets."
+        ))
+
+    syslog.syslog(
+        syslog.LOG_INFO,
+        f"Demande apprentissage {action.upper()}"
+        f" - {len(contenu)} octets"
+    )
+
+    # Creation d'un fichier temporaire prive
+
+    with tempfile.TemporaryDirectory(
+        prefix="frontmail-bayes-",
+        dir="/tmp"
+    ) as dossier:
+
+        fichier = os.path.join(
+            dossier,
+            "message.eml"
+        )
+
+        with open(fichier, "wb") as sortie:
+            sortie.write(contenu)
+
+        resultat = subprocess.run(
+            [
+                "/usr/bin/sa-learn",
+                "--" + action,
+                "--max-size",
+                str(TAILLE_MAX),
+                fichier
+            ],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=30,
+            cwd="/",
+            env={
+                "HOME": "/var/lib/spamass-milter",
+                "USER": "spamass-milter",
+                "LOGNAME": "spamass-milter",
+                "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+                "LANG": "C",
+                "LC_ALL": "C"
+            }
+        )
+
+        if resultat.returncode != 0:
+            raise ErreurAntispam('sa_learn_echec', RuntimeError(
+                "Echec de la commande sa-learn."
+            ))
+
+        rapport = resultat.stdout.strip()
+
+        correspondance = re.search(
+            r"Learned tokens from (\d+) message"
+            r"\(s\) \((\d+) message\(s\) examined\)",
+            rapport
+        )
+
+        if not correspondance:
+            raise ErreurAntispam('sa_learn_resultat_invalide', RuntimeError(
+                "Resultat sa-learn non reconnu."
+            ))
+
+        appris = int(correspondance.group(1))
+        examines = int(correspondance.group(2))
+
+    # Le fichier temporaire a ete supprime
+
+    syslog.syslog(
+        syslog.LOG_INFO,
+        f"Apprentissage {action.upper()}"
+        f" - appris={appris}"
+        f" - examines={examines}"
+    )
+
+    print(f"OK {appris} {examines}")
+
+
+if __name__ == "__main__":
+
+    try:
+        main()
+
+    except Exception as erreur:
+
+        syslog.syslog(
+            syslog.LOG_ERR,
+            f"Echec apprentissage : {type(erreur).__name__}"
+        )
+
+        print(
+            f"ERREUR : {erreur}",
+            file=sys.stderr
+        )
+
+        print("FRONTMAIL_CODE_ERREUR=" + (erreur.code if isinstance(erreur, ErreurAntispam) else "delai_depasse" if isinstance(erreur, subprocess.TimeoutExpired) else "erreur_generique"), file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,259 @@
+#!/usr/bin/python3 -I
+"""RASPIFRONTMAIL - Diagnostic SMTP direct, version 1.0."""
+import os
+import sys
+import json
+import stat
+import fcntl
+import socket
+import ssl
+import smtplib
+import subprocess
+import syslog
+from pathlib import Path
+from email.message import EmailMessage
+from email.headerregistry import Address
+from email.utils import formatdate, make_msgid
+
+os.umask(0o077)
+LOCK = '/run/lock/frontmail-postfix.lock'
+ETAT = '/usr/local/sbin/frontmail-etat-smtp-sortant'
+SASL = Path('/etc/postfix/frontmail_sasl_passwd')
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'}
+TIMEOUT = 10
+
+class Echec(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+def commande(args):
+    r = subprocess.run(args, capture_output=True, text=True, timeout=30,
+                       cwd='/', env=ENV, check=False)
+    if r.returncode != 0:
+        raise Echec('consultation', 'Consultation de la configuration impossible.')
+    return r.stdout
+
+def configuration():
+    fd = os.open(LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, 'r+') as verrou:
+        s = os.fstat(verrou.fileno())
+        if not stat.S_ISREG(s.st_mode) or s.st_uid != 0 or s.st_mode & 0o022:
+            raise Echec('verrou', 'Verrou Postfix non securise.')
+        try:
+            fcntl.flock(verrou, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Echec('postfix_occupe', 'Une operation Postfix est en cours.') from None
+        c = json.loads(commande([ETAT]))
+        if not c.get('actif') or not c.get('application', {}).get('configuration_presente'):
+            raise Echec('configuration_inactive', 'Configuration SMTP inactive ou incomplete.')
+        mode = c.get('chiffrement')
+        if mode not in ('aucun', 'starttls', 'tls'):
+            raise Echec('tls_mode', 'Mode TLS non supporte.')
+        if c.get('authentification'):
+            if mode == 'aucun':
+                raise Echec('auth_sans_tls', 'Authentification sans TLS interdite.')
+            for p in (SASL, Path(str(SASL) + '.db')):
+                s = p.lstat()
+                if not stat.S_ISREG(s.st_mode) or s.st_uid != 0 or s.st_gid != 0 or stat.S_IMODE(s.st_mode) != 0o600:
+                    raise Echec('sasl_permissions', 'Permissions SASL incorrectes.')
+            user, sep, secret = commande(['/usr/sbin/postmap', '-q', c['relayhost'], 'hash:' + str(SASL)]).rstrip('\r\n').partition(':')
+            if not sep or not secret or user != c.get('identifiant'):
+                raise Echec('identifiants_indisponibles', 'Identifiants SMTP indisponibles.')
+        else:
+            user, secret = '', ''
+        return c, user, secret
+
+class DiagnosticSMTP(smtplib.SMTP):
+    def __init__(self, mode, contexte, etapes, **kw):
+        self.mode = mode
+        self.contexte = contexte
+        self.etapes = etapes
+        self.phase = 'connexion_tcp'
+        super().__init__(**kw)
+
+    def _get_socket(self, host, port, timeout):
+        sock = super()._get_socket(host, port, timeout)
+        self.etapes.append({'etape': 'connexion_tcp', 'ok': True})
+        if self.mode == 'tls':
+            self.phase = 'tls'
+            try:
+                sock = self.contexte.wrap_socket(sock, server_hostname=host)
+            except BaseException:
+                sock.close()
+                raise
+            self.etapes.append({'etape': 'tls', 'ok': True, 'protocole': sock.version()})
+        self.phase = 'accueil_smtp'
+        return sock
+
+def adresse(v):
+    if not isinstance(v, str) or not v or any(ord(x) < 33 or ord(x) == 127 for x in v):
+        raise Echec('adresse_invalide', 'Adresse de messagerie invalide.')
+    a = Address(addr_spec=v)
+    if not a.username or not a.domain or a.addr_spec != v:
+        raise Echec('adresse_invalide', 'Adresse de messagerie invalide.')
+    return a
+
+def verifier_code(code, codes):
+    if code not in codes:
+        raise smtplib.SMTPResponseException(code, b'')
+
+def lire_langue_test():
+    # Appels historiques sans donnees : francais par defaut.
+    if sys.stdin.isatty():
+        return 'fr'
+    contenu = sys.stdin.buffer.read(129)
+    if not contenu.strip():
+        return 'fr'
+    if len(contenu) > 128:
+        raise ValueError('Demande de langue invalide.')
+    demande = json.loads(contenu.decode('utf-8'))
+    if not isinstance(demande, dict) or set(demande) != {'langue'} or demande['langue'] not in ('fr', 'en'):
+        raise ValueError('Demande de langue invalide.')
+    return demande['langue']
+
+
+def contenu_message_test(langue):
+    if langue == 'en':
+        return ('RASPIFRONTMAIL - Outbound SMTP test',
+                'Hello,\n\nRASPIFRONTMAIL outbound SMTP relay test.\n\nKind regards,\nRASPIFRONTMAIL\n')
+    return ('RASPIFRONTMAIL - Test SMTP sortant',
+            'Bonjour,\n\nTest du relais SMTP sortant RASPIFRONTMAIL.\n\nCordialement,\nRASPIFRONTMAIL\n')
+
+
+def executer(action, resultat, langue='fr'):
+    etapes = resultat['etapes']
+    phase = 'configuration'
+    client = None
+    try:
+        c, user, secret = configuration()
+        app = c['application']
+        expediteur = adresse(app['adresse_expediteur'])
+        destinataire = adresse(app['destinataire_notifications'])
+        nom = app['nom_expediteur']
+        if not isinstance(nom, str) or any(ord(x) < 32 or ord(x) == 127 for x in nom):
+            raise Echec('nom_invalide', 'Nom expediteur invalide.')
+        host, port, mode = c['serveur'], c['port'], c['chiffrement']
+        resultat.update(serveur=host, port=port, chiffrement=mode)
+        etapes.append({'etape': phase, 'ok': True})
+        phase = 'dns'
+        socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        etapes.append({'etape': phase, 'ok': True})
+        contexte = ssl.create_default_context(cafile='/etc/ssl/certs/ca-certificates.crt')
+        phase = 'connexion_tcp'
+        client = DiagnosticSMTP(mode, contexte, etapes, timeout=TIMEOUT)
+        client._host = host
+        code, _ = client.connect(host, port)
+        verifier_code(code, (220,))
+        etapes.append({'etape': 'accueil_smtp', 'ok': True})
+        phase = 'ehlo'
+        verifier_code(client.ehlo()[0], (250,))
+        etapes.append({'etape': phase, 'ok': True})
+        if mode == 'starttls':
+            phase = 'tls'
+            client.starttls(context=contexte)
+            etapes.append({'etape': phase, 'ok': True, 'protocole': client.sock.version()})
+            phase = 'ehlo_apres_tls'
+            verifier_code(client.ehlo()[0], (250,))
+            etapes.append({'etape': phase, 'ok': True})
+        elif mode == 'aucun':
+            etapes.append({'etape': 'tls', 'ok': True, 'ignoree': True})
+        phase = 'authentification'
+        if user:
+            client.login(user, secret)
+            etapes.append({'etape': phase, 'ok': True})
+        else:
+            etapes.append({'etape': phase, 'ok': True, 'ignoree': True})
+        phase = 'expediteur'
+        verifier_code(client.mail(expediteur.addr_spec)[0], (250,))
+        etapes.append({'etape': phase, 'ok': True})
+        phase = 'destinataire'
+        verifier_code(client.rcpt(destinataire.addr_spec)[0], (250, 251, 252))
+        etapes.append({'etape': phase, 'ok': True})
+        if action == 'envoyer':
+            phase = 'message'
+            msg = EmailMessage()
+            msg['From'] = Address(display_name=nom, username=expediteur.username, domain=expediteur.domain)
+            msg['To'] = destinataire
+            sujet, corps = contenu_message_test(langue)
+            msg['Subject'] = sujet
+            msg['Date'] = formatdate(localtime=True)
+            msg['Message-ID'] = make_msgid()
+            msg.set_content(corps, cte='quoted-printable')
+            verifier_code(client.data(msg.as_bytes(policy=msg.policy.clone(linesep='\r\n')))[0], (250,))
+            resultat['message_accepte'] = True
+            etapes.append({'etape': phase, 'ok': True})
+        else:
+            phase = 'annulation_smtp'
+            verifier_code(client.rset()[0], (250,))
+            etapes.append({'etape': phase, 'ok': True})
+        resultat['ok'] = True
+        resultat['code_message'] = 'test_message_ok' if action == 'envoyer' else 'test_diagnostic_ok'
+        resultat['message'] = ('Message accepte par le relais SMTP.' if action == 'envoyer' else 'Diagnostic valide. Aucun message transmis.')
+    except Exception as exc:
+        if client is not None and phase == 'connexion_tcp':
+            phase = client.phase
+        if isinstance(exc, Echec):
+            message = str(exc)
+            code = exc.code
+        elif isinstance(exc, ssl.SSLCertVerificationError):
+            message = 'Certificat TLS invalide ou identite du serveur incorrecte.'
+            code = 'certificat'
+        elif isinstance(exc, ssl.SSLError):
+            message = 'Negociation TLS impossible.'
+            code = 'tls'
+        elif isinstance(exc, socket.gaierror):
+            message = 'Resolution DNS impossible.'
+            code = 'dns'
+        elif isinstance(exc, TimeoutError):
+            message = 'Delai de reponse depasse.'
+            code = 'delai'
+        elif isinstance(exc, ConnectionRefusedError):
+            message = 'Connexion refusee.'
+            code = 'connexion'
+        elif isinstance(exc, smtplib.SMTPAuthenticationError):
+            message = 'Authentification SMTP refusee.'
+            code = 'auth'
+        elif isinstance(exc, smtplib.SMTPNotSupportedError):
+            message = 'Fonction SMTP requise non supportee.'
+            code = 'fonction'
+        elif isinstance(exc, smtplib.SMTPResponseException):
+            message = 'Commande SMTP refusee.'
+            code = 'commande'
+        else:
+            message = 'Echec de la communication ou de la configuration SMTP.'
+            code = 'communication'
+        erreur = {'etape': phase, 'ok': False, 'message': message, 'code_erreur': 'test_' + code}
+        if isinstance(exc, smtplib.SMTPResponseException):
+            erreur['code_smtp'] = exc.smtp_code
+        etapes.append(erreur)
+        resultat['erreur'] = message
+        resultat['code_erreur'] = 'test_' + code
+    finally:
+        if client is not None:
+            # Ne pas transformer une acceptation DATA en echec a cause de QUIT.
+            client.close()
+
+def main():
+    resultat = {'ok': False, 'message_accepte': False, 'reception_confirmee': False,
+                'test_direct': True, 'etapes': []}
+    if os.geteuid() != 0 or len(sys.argv) != 2 or sys.argv[1] not in ('diagnostiquer', 'envoyer'):
+        resultat['erreur'] = 'Execution root et action autorisee obligatoires.'
+        resultat['code_erreur'] = 'test_action_interdite'
+    else:
+        resultat['action'] = sys.argv[1]
+        try:
+            langue = lire_langue_test() if sys.argv[1] == 'envoyer' else 'fr'
+        except (ValueError, UnicodeError, OSError):
+            resultat['erreur'] = 'Demande de langue invalide.'
+            resultat['code_erreur'] = 'test_action_interdite'
+        else:
+            executer(sys.argv[1], resultat, langue)
+    syslog.openlog('frontmail-smtp-sortant-test', syslog.LOG_PID, syslog.LOG_AUTH)
+    syslog.syslog(syslog.LOG_INFO if resultat['ok'] else syslog.LOG_WARNING,
+                  'Test SMTP direct : ' + ('OK' if resultat['ok'] else 'ECHEC') + ' - ' + resultat.get('action', 'invalide'))
+    print(json.dumps(resultat, ensure_ascii=False, indent=4))
+    return 0 if resultat['ok'] else 1
+
+if __name__ == '__main__':
+    sys.exit(main())

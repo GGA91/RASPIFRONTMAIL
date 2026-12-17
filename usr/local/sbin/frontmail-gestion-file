@@ -1,0 +1,315 @@
+#!/usr/bin/python3 -I
+
+import os
+import re
+import sys
+import json
+import fcntl
+import syslog
+import subprocess
+
+os.umask(0o077)
+
+ACTIONS = (
+    "consulter",
+    "relancer",
+    "retenir",
+    "liberer",
+    "supprimer"
+)
+
+
+class ErreurFilePostfix(ValueError):
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def journal(message, priorite=syslog.LOG_INFO):
+
+    syslog.openlog("frontmail-admin")
+    syslog.syslog(priorite, message)
+
+
+def commande(*args):
+
+    resultat = subprocess.run(
+        args,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=30,
+        cwd="/",
+        env={
+            "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+            "LANG": "C"
+        }
+    )
+
+    if resultat.returncode != 0:
+
+        raise RuntimeError(
+            resultat.stderr.strip()
+            or "Echec commande Postfix."
+        )
+
+    return resultat.stdout.strip()
+
+
+def chercher_message(queue_id):
+
+    contenu = commande(
+        "/usr/sbin/postqueue",
+        "-j"
+    )
+
+    for ligne in contenu.splitlines():
+
+        message = json.loads(ligne)
+
+        if message["queue_id"] == queue_id:
+            return message
+
+    return None
+
+
+def gerer_message(
+    action,
+    queue_id,
+    arrivee,
+    taille,
+    expediteur
+):
+
+    message = chercher_message(queue_id)
+
+    if message is None:
+
+        raise ErreurFilePostfix(
+            'message_absent',
+            "Ce message n'existe plus."
+        )
+
+    # Verification de l'identite du message
+
+    if (
+        int(message["arrival_time"]) != arrivee
+        or int(message["message_size"]) != taille
+        or message["sender"] != expediteur
+    ):
+
+        raise ErreurFilePostfix(
+            'message_identite',
+            "Identite du message non conforme."
+        )
+
+    file = message["queue_name"]
+
+    # Verification de l'etat du message
+
+    files_autorisees = {
+        "relancer": ("deferred",),
+        "retenir": ("deferred",),
+        "liberer": ("hold",),
+        "supprimer": ("hold",)
+    }
+
+    if action in files_autorisees:
+
+        if file not in files_autorisees[action]:
+
+            raise ErreurFilePostfix(
+                'message_incompatible',
+                "Operation incompatible avec "
+                "l'etat actuel du message."
+            )
+
+    journal(
+        f"Demande {action} message {queue_id}"
+        f" - file {file}"
+    )
+
+    if action == "consulter":
+
+        entetes = commande(
+            "/usr/sbin/postcat",
+            "-h",
+            "-q",
+            queue_id
+        )
+
+        print(entetes)
+
+    elif action == "relancer":
+
+        commande(
+            "/usr/sbin/postqueue",
+            "-i",
+            queue_id
+        )
+
+        print(
+            "Relance du message demandee."
+        )
+
+    elif action == "retenir":
+
+        commande(
+            "/usr/sbin/postsuper",
+            "-h",
+            queue_id,
+            "deferred"
+        )
+
+        apres = chercher_message(queue_id)
+
+        if (
+            apres is None
+            or apres["queue_name"] != "hold"
+        ):
+
+            raise RuntimeError(
+                "Mise en attente non confirmee."
+            )
+
+        print("Message retenu avec succes.")
+
+    elif action == "liberer":
+
+        commande(
+            "/usr/sbin/postsuper",
+            "-H",
+            queue_id,
+            "hold"
+        )
+
+        apres = chercher_message(queue_id)
+
+        if (
+            apres is not None
+            and apres["queue_name"] == "hold"
+        ):
+
+            raise RuntimeError(
+                "Liberation non confirmee."
+            )
+
+        print("Message libere avec succes.")
+
+    elif action == "supprimer":
+
+        commande(
+            "/usr/sbin/postsuper",
+            "-d",
+            queue_id,
+            "hold"
+        )
+
+        if chercher_message(queue_id) is not None:
+
+            raise RuntimeError(
+                "Suppression non confirmee."
+            )
+
+        print("Message absent de la file.")
+
+    journal(
+        f"Operation {action} terminee : {queue_id}"
+    )
+
+
+def main():
+
+    if os.geteuid() != 0:
+
+        raise PermissionError(
+            "Execution root obligatoire."
+        )
+
+    if len(sys.argv) != 6:
+
+        raise ValueError(
+            "Cinq parametres attendus."
+        )
+
+    action = sys.argv[1]
+    queue_id = sys.argv[2]
+
+    if action not in ACTIONS:
+
+        raise ValueError(
+            "Action non autorisee."
+        )
+
+    # Refus des identifiants invalides
+    # et des commandes globales ALL
+
+    if (
+        not re.fullmatch(
+            r"[A-Za-z0-9]{5,64}",
+            queue_id
+        )
+        or queue_id.upper() == "ALL"
+    ):
+
+        raise ValueError(
+            "Queue ID invalide."
+        )
+
+    arrivee = int(sys.argv[3])
+    taille = int(sys.argv[4])
+    expediteur = sys.argv[5]
+
+    if arrivee <= 0 or taille < 0:
+
+        raise ValueError(
+            "Parametres invalides."
+        )
+
+    # Verrou commun avec nos scripts Postfix
+
+    with open(
+        "/run/lock/frontmail-postfix.lock",
+        "a"
+    ) as verrou:
+
+        fcntl.flock(
+            verrou,
+            fcntl.LOCK_EX
+        )
+
+        gerer_message(
+            action,
+            queue_id,
+            arrivee,
+            taille,
+            expediteur
+        )
+
+
+if __name__ == "__main__":
+
+    try:
+
+        main()
+
+    except Exception as erreur:
+
+        journal(
+            str(erreur),
+            syslog.LOG_ERR
+        )
+
+        print(
+            f"ERREUR : {erreur}",
+            file=sys.stderr
+        )
+
+        code = (
+            erreur.code if isinstance(erreur, ErreurFilePostfix)
+            else "operation_erreur"
+        )
+        print("FRONTMAIL_CODE_ERREUR=" + code, file=sys.stderr)
+
+        sys.exit(1)

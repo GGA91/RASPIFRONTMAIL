@@ -1,0 +1,86 @@
+# ============================================================
+# RASPIFRONTMAIL
+# Protection des fichiers locaux et confidentiels
+# Version 1.3.0
+# ============================================================
+
+# Configurations propres a chaque installation - Interface Web
+/var/www/raspifrontmail/config/application.php
+/var/www/raspifrontmail/config/database.php
+
+# Configurations propres a chaque installation - Collecteurs
+/opt/raspifrontmail/scripts/configuration.php
+/opt/raspifrontmail/scripts/connexion.php
+
+# Identifiants et configurations confidentielles
+/etc/frontmail/fetchmail/fetchmailrc
+/etc/frontmail/smtp-sortant.json
+/etc/frontmail/routage-smtp.json
+/etc/frontmail/rbl.json
+/etc/raspifrontmail-monitor.conf
+/etc/postfix/frontmail_sasl_passwd*
+/etc/postfix/relay_recipients*
+/etc/postfix/transport*
+/etc/spamassassin/frontmail_whitelist.cf
+/etc/spamassassin/frontmail_blacklist.cf
+
+# Certificats et cles privees
+/etc/postfix/tls/
+/etc/ssl/
+/etc/letsencrypt/
+.ssh/
+*.key
+*.pem
+*.crt
+*.cer
+*.p12
+*.pfx
+
+# Bases de donnees et fichiers compiles
+*.db
+*.sqlite
+*.sqlite3
+*.sql.gz
+
+# Variables d'environnement
+.env
+.env.*
+!.env.example
+
+# Sauvegardes et anciennes versions
+*.bak
+*.backup
+*.original
+*.orig
+*.validated
+*.old
+*.avant-*
+*.v[0-9]*
+*~
+*.swp
+
+# Journaux et donnees d'exploitation
+*.log
+/var/log/
+/var/mail/
+/var/spool/
+/var/lib/
+/var/backups/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+
+# Fichiers des editeurs et systemes
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Fichiers temporaires
+*.tmp
+*.temp
+/tmp/
